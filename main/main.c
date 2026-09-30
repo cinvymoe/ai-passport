@@ -5,6 +5,7 @@
 #include "bsp_i2c.h"
 #include "bsp_display.h"
 #include "bsp_button.h"
+#include "bsp_battery.h"
 #include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
 #include "demo.h"
 #include "demo_navigation.h"
@@ -137,6 +138,14 @@ void app_main(void) {
 
     bsp_i2c_init();
     bsp_i2c_scan();
+
+    // 电量计:HOME 右上角百分比的数据源(spec R2)。芯片不应答时容忍失败,
+    // bsp_battery_soc() 此后返回 -1,UI 显示 "--"。
+    esp_err_t batt_err = bsp_battery_init();
+    if (batt_err != ESP_OK) {
+        ESP_LOGW(TAG, "电量计初始化失败: %s(HOME 电量将显示 --)",
+                 esp_err_to_name(batt_err));
+    }
 
     // 屏幕是本应用的 UI 载体,失败就没有页面可言 —— 打清楚日志后退出。
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {

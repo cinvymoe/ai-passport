@@ -4,8 +4,32 @@
 // 存活断言的桩实现覆盖(本文件);测试静态名一律用 mjrt_ 前缀,避免与
 // demo_runtime.c(test_*)、demo_mahjong.c(s_*)、mahjong_transfer.c(s_active)
 // 的静态名合并。
+//
+// T4(W2)增补:R3 焦点迁移 / R2 电量指示断言需要可观察的对象态、重绘调用、
+// 文字色与可区分的对象句柄。mj_page_stubs.h 内相关函数为弱定义——经宏改名
+// 后由本文件强定义接管全部调用点(单 TU,改名后的弱定义随 --gc-sections 消除)。
 #include "demo_stubs/demo_runtime.c"
+
+#define lv_obj_create               mjrt_shadow_lv_obj_create
+#define lv_label_create             mjrt_shadow_lv_label_create
+#define lv_obj_add_state            mjrt_shadow_lv_obj_add_state
+#define lv_obj_remove_state         mjrt_shadow_lv_obj_remove_state
+#define lv_obj_set_style_text_color mjrt_shadow_lv_obj_set_style_text_color
 #include "demo_stubs/mj_page_stubs.h"
+#undef lv_obj_create
+#undef lv_label_create
+#undef lv_obj_add_state
+#undef lv_obj_remove_state
+#undef lv_obj_set_style_text_color
+
+/* 强定义原型:保证随后并入的 demo_mahjong.c 调用点可见(-Werror 下隐式声明即错) */
+lv_obj_t *lv_obj_create(lv_obj_t *parent);
+lv_obj_t *lv_label_create(lv_obj_t *parent);
+void lv_obj_add_state(lv_obj_t *object, int state);
+void lv_obj_remove_state(lv_obj_t *object, int state);
+void lv_obj_set_style_text_color(lv_obj_t *object, uint32_t color, int selector);
+void lv_obj_invalidate(lv_obj_t *object); /* 宿主桩未覆盖的 LVGL API,T4 起页面使用 */
+int bsp_battery_soc(void);                /* R2:宿主无电量计,返回值由用例注入 */
 
 #include "../main/mahjong_score.c"
 #include "../main/mahjong_proto.c"
@@ -16,6 +40,62 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+/* ───────────── T4 强定义 LVGL/电量桩:对象池 + 状态/重绘/颜色记录 ───────────── */
+#define MJRT_OBJ_POOL 1024
+static lv_obj_t mjrt_obj_pool[MJRT_OBJ_POOL];
+static unsigned mjrt_obj_n;
+static unsigned mjrt_obj_state[MJRT_OBJ_POOL]; /* LV_STATE_* 位集 */
+static unsigned mjrt_obj_inval[MJRT_OBJ_POOL]; /* 最后一次 invalidate 的序号 */
+static unsigned mjrt_inval_seq;
+static uint32_t mjrt_last_text_color;
+static lv_obj_t *mjrt_last_color_obj;
+static int mjrt_batt_soc = 73; /* R2 用例注入的电量百分比(-1=读失败) */
+
+static unsigned mjrt_obj_idx(const lv_obj_t *o)
+{
+    for (unsigned i = 0; i < mjrt_obj_n; i++) {
+        if (&mjrt_obj_pool[i] == o) return i;
+    }
+    assert(!"LVGL 对象未出自测试对象池");
+    return 0;
+}
+
+lv_obj_t *lv_obj_create(lv_obj_t *parent)
+{
+    (void)parent;
+    assert(mjrt_obj_n < MJRT_OBJ_POOL);
+    return &mjrt_obj_pool[mjrt_obj_n++];
+}
+lv_obj_t *lv_label_create(lv_obj_t *parent) { return lv_obj_create(parent); }
+void lv_obj_add_state(lv_obj_t *object, int state)
+{
+    mjrt_obj_state[mjrt_obj_idx(object)] |= (unsigned)state;
+}
+void lv_obj_remove_state(lv_obj_t *object, int state)
+{
+    mjrt_obj_state[mjrt_obj_idx(object)] &= ~(unsigned)state;
+}
+void lv_obj_invalidate(lv_obj_t *object)
+{
+    mjrt_obj_inval[mjrt_obj_idx(object)] = ++mjrt_inval_seq;
+}
+void lv_obj_set_style_text_color(lv_obj_t *object, uint32_t color, int selector)
+{
+    (void)selector;
+    mjrt_last_text_color = color;
+    mjrt_last_color_obj = object;
+}
+int bsp_battery_soc(void) { return mjrt_batt_soc; }
+
+static bool mjrt_focused(const lv_obj_t *o)
+{
+    return (mjrt_obj_state[mjrt_obj_idx(o)] & LV_STATE_FOCUSED) != 0;
+}
+static unsigned mjrt_inval_of(const lv_obj_t *o)
+{
+    return mjrt_obj_inval[mjrt_obj_idx(o)];
+}
 
 /* ───────────── esp_wifi 桩实现(存活断言,仿 wifi runtime 测试) ───────────── */
 static bool mjrt_wifi_live, mjrt_wifi_running;
@@ -171,7 +251,7 @@ static void mjrt_assert_clean(void)
     assert(!s_recv_registered && !s_send_registered);
     /* UI 遗留:定时器停尽、无屏无弹窗 */
     assert(!s_t_offer && !s_t_timeout && !s_t_return && !s_t_commit);
-    assert(!s_t_flash && !s_t_blink && !s_t_breathe);
+    assert(!s_t_flash && !s_t_blink && !s_t_breathe && !s_t_battery);
     assert(!s_scr && !s_ui.popup);
 }
 
@@ -199,6 +279,14 @@ int main(void)
     char stored_name[MJ_NAME_STORE_MAX + 1];
     unsigned sends_before;
 
+    /* ── 0) R5 布局常量:行高 ≥40px;行不重叠;五行/四行布局应付条与发送按钮均在 240×320 内 ── */
+    assert(MJ_ROW_H >= 40);                                /* spec R5 行高下限 */
+    assert(MJ_ROW_STEP >= MJ_ROW_H);                       /* 行卡不重叠 */
+    assert(MJ_ROWS_Y + 4 * MJ_ROW_STEP + MJ_ROW_H <= MJ_PAY_Y); /* 五行末行 → 应付条 */
+    assert(MJ_ROWS_Y + 3 * MJ_ROW_STEP + MJ_ROW_H <= MJ_PAY_Y); /* 四行(番≥5 隐符行) */
+    assert(MJ_PAY_Y + MJ_PAY_H <= MJ_SEND_BTN_Y);          /* 应付条不压发送按钮 */
+    assert(MJ_SEND_BTN_Y + MJ_SEND_BTN_H <= MJ_SCREEN_H);  /* 发送按钮底边 ≤320 */
+
     /* ── 1) 生命周期:enter/start/stop/exit 后句柄全归零;重复 start/stop 幂等 ── */
     nvs_stub_reset();
     nvs_stub_set_mac(0x24, 0x6F, 0x28, 0x7A, 0xAB, 0xCD);
@@ -207,6 +295,28 @@ int main(void)
     /* 默认名 "MJ-ABCD" 经 sanitize_name 规整('−' 不在 A-Z 0-9 集合) */
     assert(strcmp(s_name, "MJ0ABCD") == 0);
     assert(demo_mahjong_start() == ESP_ERR_INVALID_STATE); /* 重复 start 幂等 */
+
+    /* ── 1b) R3:HOME 焦点金框随 UP/DOWN 迁移,旧/新焦点同帧 lv_obj_invalidate ── */
+    {
+        lv_obj_t *give = s_focus_objs[0];
+        lv_obj_t *adjust = s_focus_objs[1];
+        lv_obj_t *settings = s_focus_objs[2];
+        assert(mjrt_focused(give) && !mjrt_focused(adjust) && !mjrt_focused(settings));
+        unsigned seq0 = mjrt_inval_seq;
+        mjrt_key(BSP_BTN_DOWN);                        /* 给分 → 调整 */
+        assert(s_focus_idx == 1);
+        assert(!mjrt_focused(give) && mjrt_focused(adjust) && !mjrt_focused(settings));
+        assert(mjrt_inval_of(give) > seq0);            /* 旧焦点已 inval */
+        assert(mjrt_inval_of(adjust) > seq0);          /* 新焦点已 inval */
+        seq0 = mjrt_inval_seq;
+        mjrt_key(BSP_BTN_UP);                          /* 调整 → 给分 */
+        assert(s_focus_idx == 0 && mjrt_focused(give) && !mjrt_focused(adjust));
+        assert(mjrt_inval_of(give) > seq0 && mjrt_inval_of(adjust) > seq0);
+        mjrt_key(BSP_BTN_UP);                          /* 回绕 → 设置 */
+        assert(s_focus_idx == 2 && mjrt_focused(settings) && !mjrt_focused(give));
+        mjrt_key(BSP_BTN_DOWN);                        /* 回绕 → 给分 */
+        assert(s_focus_idx == 0 && mjrt_focused(give) && !mjrt_focused(settings));
+    }
 
     /* ── 2) 桩注入 OFFER(rssi=-13,贴近)连续 5 帧:贴近即给,直接入账(免确认) ── */
     mj_frame_t offer = {
@@ -247,6 +357,28 @@ int main(void)
     /* ── 7) stop 后再 enter/start 可用;store 保留上次入账 ── */
     mjrt_boot();
     assert(s_score == MJ_SCORE_INITIAL + 1000);     /* NVS 持久化生效 */
+    mjrt_shutdown();
+
+    /* ── 7b) R2:HOME 电量指示——文本/颜色/边界/读失败;定时器随页面生灭 ── */
+    mjrt_boot();
+    assert(s_t_battery);                            /* build_home 创建 5s 刷新定时器 */
+    mjrt_batt_soc = 73;  cb_battery_tick(NULL);
+    assert(strcmp(test_status, "73%") == 0);
+    assert(mjrt_last_text_color == (uint32_t)MJ_COL_TEXT);
+    assert(mjrt_last_color_obj == s_ui.home_batt);
+    mjrt_batt_soc = 15;  cb_battery_tick(NULL);     /* <20% 红 */
+    assert(strcmp(test_status, "15%") == 0);
+    assert(mjrt_last_text_color == (uint32_t)MJ_COL_RED);
+    mjrt_batt_soc = 0;   cb_battery_tick(NULL);     /* 边界:0% 仍红 */
+    assert(strcmp(test_status, "0%") == 0 && mjrt_last_text_color == (uint32_t)MJ_COL_RED);
+    mjrt_batt_soc = 20;  cb_battery_tick(NULL);     /* 边界:20% 恢复默认色 */
+    assert(strcmp(test_status, "20%") == 0 && mjrt_last_text_color == (uint32_t)MJ_COL_TEXT);
+    mjrt_batt_soc = 100; cb_battery_tick(NULL);
+    assert(strcmp(test_status, "100%") == 0 && mjrt_last_text_color == (uint32_t)MJ_COL_TEXT);
+    mjrt_batt_soc = -1;  cb_battery_tick(NULL);     /* 读失败显示 -- */
+    assert(strcmp(test_status, "--") == 0 && mjrt_last_text_color == (uint32_t)MJ_COL_TEXT);
+    mjrt_key(BSP_BTN_OK);                           /* 给分 → COMPUTE:离开 HOME */
+    assert(s_state == PG_COMPUTE && !s_t_battery);  /* 定时器在页面销毁前回收 */
     mjrt_shutdown();
 
     /* ── 8) 算分集成向量 A:4番30符 子荣和 = 7700,COMPUTE→SENDING→COMMITTED 扣分 ── */

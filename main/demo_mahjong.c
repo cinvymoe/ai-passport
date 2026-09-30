@@ -18,6 +18,7 @@
 #include "demo.h"
 #include "demo_radio.h"
 #include "bsp_display.h"
+#include "bsp_battery.h"
 #include "mahjong_score.h"
 #include "mahjong_proto.h"
 #include "mahjong_store.h"
@@ -75,11 +76,19 @@ static const char *MJ_TAG = "demo_mahjong";
 #define MJ_RADIUS       8
 #define MJ_BORDER_W     1
 #define MJ_BTN_H        44
-#define MJ_ROW_H        34                    /* ≥ app_font_20 实际行高(≈28)+3 偏移,防溢出重叠 */
-#define MJ_ROW_STEP     (MJ_ROW_H + 6)   /* 行卡 34 + 间距 6:五行 46..240 */
-#define MJ_ROWS_Y       46                    /* COMPUTE 首行 y */
-#define MJ_SEND_BTN_Y   282                   /* COMPUTE 发送按钮 y(282+34=316,贴底 4px 余量) */
-#define MJ_PAY_Y        244                   /* COMPUTE 应付条 y(244..278) */
+/* COMPUTE 表格(spec R5):行高 ≥40px;五行 34..250,应付条 254..282,发送 286..320 贴底 */
+#define MJ_ROW_H        40                    /* ≥40(spec R5);行内 24px 字行高上下各 8px */
+#define MJ_ROW_STEP     (MJ_ROW_H + 4)        /* 行卡 40 + 间距 4 */
+#define MJ_ROWS_Y       34                    /* COMPUTE 首行 y(标题 8+24 之下) */
+#define MJ_PAY_Y        254                   /* COMPUTE 应付条 y(254..282) */
+#define MJ_PAY_H        28                    /* 应付条高(28px 容纳 24px 字) */
+#define MJ_SEND_BTN_Y   286                   /* COMPUTE 发送按钮 y(286+34=320 贴底) */
+#define MJ_SEND_BTN_H   34
+/* HOME 信息层级(spec R4):标题/电量行 → 昵称醒目位 → 分数主视觉 → 三菜单项 */
+#define MJ_MENU_Y       182                   /* HOME 首个菜单 y(182/228/274,末项底 314) */
+#define MJ_MENU_H       40
+#define MJ_MENU_STEP    (MJ_MENU_H + 6)
+#define MJ_BATTERY_MS   5000                  /* HOME 电量刷新周期(spec R2 ≤5s) */
 #define MJ_FOCUS_MS     150                   /* 焦点样式过渡 */
 #define MJ_UI_LOCK_MS   250
 #define MJ_STOP_TIMEOUT_MS 2000
@@ -172,6 +181,7 @@ static struct {
     /* HOME */
     lv_obj_t *home_score;
     lv_obj_t *home_name;
+    lv_obj_t *home_batt;              /* 右上角电量百分比(R2) */
     /* COMPUTE */
     lv_obj_t *comp_card[MJR_COUNT];
     lv_obj_t *comp_bar[MJR_COUNT];    /* 选中行金色左边条 4px */
@@ -209,6 +219,7 @@ static lv_timer_t *s_t_commit;   /* COMMITTED×3 @100ms */
 static lv_timer_t *s_t_flash;    /* ADJUST 分数闪 400ms */
 static lv_timer_t *s_t_blink;    /* 重置二次确认红闪 300ms */
 static lv_timer_t *s_t_breathe;  /* 呼吸条 300ms */
+static lv_timer_t *s_t_battery;  /* HOME 电量刷新 5s(R2) */
 static uint8_t s_breathe_phase;
 
 /* 全部 lv_timer 的删除必须在持锁区完成(删屏前停尽,见 stop/exit/切屏) */
@@ -229,6 +240,7 @@ static void timers_delete_all(void)
     timer_kill(&s_t_flash);
     timer_kill(&s_t_blink);
     timer_kill(&s_t_breathe);
+    timer_kill(&s_t_battery);
 }
 
 /* 前置声明(定义在后、先被引用的静态函数) */
@@ -240,6 +252,7 @@ static void cb_commit_tick(lv_timer_t *timer);
 static void cb_flash_tick(lv_timer_t *timer);
 static void cb_blink_tick(lv_timer_t *timer);
 static void cb_breathe_tick(lv_timer_t *timer);
+static void cb_battery_tick(lv_timer_t *timer);
 
 /* ───────────────────────── 样式表(静态,enter 时初始化一次) ───────────────────────── */
 
@@ -337,6 +350,20 @@ static void focus_apply(void)
     }
 }
 
+/* 焦点迁移(spec R3):旧焦点去 FOCUSED、新焦点加 FOCUSED,两者同帧 invalidate。
+ * 样式系统本可自愈重绘,显式 inval 是契约行为(宿主测试可断言)。 */
+static void focus_switch(int old_idx, int new_idx)
+{
+    if (old_idx != new_idx && old_idx >= 0 && old_idx < s_focus_cnt) {
+        lv_obj_remove_state(s_focus_objs[old_idx], LV_STATE_FOCUSED);
+        lv_obj_invalidate(s_focus_objs[old_idx]);
+    }
+    if (new_idx >= 0 && new_idx < s_focus_cnt) {
+        lv_obj_add_state(s_focus_objs[new_idx], LV_STATE_FOCUSED);
+        lv_obj_invalidate(s_focus_objs[new_idx]);
+    }
+}
+
 static void focus_setup(lv_obj_t *const *objs, int cnt, int idx)
 {
     s_focus_cnt = cnt > MJ_FOCUS_MAX ? MJ_FOCUS_MAX : cnt;
@@ -349,9 +376,10 @@ static void focus_move_wrap(int dir, int cycle_end)
 {
     /* cycle_end:参与循环的条目数(发送按钮等尾部条目只在指定路径进入) */
     if (cycle_end <= 0) return;
+    int old_idx = s_focus_idx;
     if (s_focus_idx >= cycle_end) s_focus_idx = 0;
     s_focus_idx = (s_focus_idx + dir + cycle_end) % cycle_end;
-    focus_apply();
+    focus_switch(old_idx, s_focus_idx);
 }
 
 /* 焦点移动是纯 UI 操作:持短锁封装,供页面任务直接调用 */
@@ -406,6 +434,23 @@ static void ui_refresh_score(void)
     if (s_ui.send_result) lv_label_set_text(s_ui.send_result, buf);
 }
 
+/* HOME 右上角电量(LVGL 上下文;spec R2:读失败 "--",<20% 红) */
+static void ui_refresh_battery(void)
+{
+    if (!s_ui.home_batt) return;
+    int soc = bsp_battery_soc();
+    if (soc < 0) {
+        lv_label_set_text(s_ui.home_batt, "--");
+    } else {
+        char buf[16]; /* %d%% 最坏 12 字符,留足避免 format-truncation */
+        snprintf(buf, sizeof(buf), "%d%%", soc);
+        lv_label_set_text(s_ui.home_batt, buf);
+    }
+    lv_obj_set_style_text_color(s_ui.home_batt,
+                                lv_color_hex((soc >= 0 && soc < 20) ? MJ_COL_RED
+                                                                    : MJ_COL_TEXT), 0);
+}
+
 /* ───────────────────────── HOME ───────────────────────── */
 
 static void build_home(void)
@@ -413,28 +458,37 @@ static void build_home(void)
     timers_delete_all();
     show_screen(screen_new());
 
-    label_new(s_scr, MJT_APP_TITLE, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_MARGIN, 14, false);
+    /* 顶行:标题(左,弱化)+ 电量百分比(右,R2;右对齐固定宽,右缘对齐页边距) */
+    label_new(s_scr, MJT_APP_TITLE, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_MARGIN, 10, false);
+    s_ui.home_batt = label_new(s_scr, "--", MJ_COL_TEXT, LV_ALIGN_TOP_LEFT, 168, 10, false);
+    lv_obj_set_width(s_ui.home_batt, 60);
+    lv_obj_set_style_text_align(s_ui.home_batt, LV_TEXT_ALIGN_RIGHT, 0);
 
-    lv_obj_t *card = card_new(s_scr, MJ_MARGIN, 48, 216, 100, false, false);
+    /* 昵称醒目位(R4):分数卡上方居中,亮色 app_font_20,不再是卡底淡注脚 */
+    s_ui.home_name = label_new(s_scr, s_name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 38, false);
 
+    /* 分数主视觉:216×104 大卡,app_font_40 金色居中 */
+    lv_obj_t *card = card_new(s_scr, MJ_MARGIN, 70, 216, 104, false, false);
     char buf[24];
     snprintf(buf, sizeof(buf), "%ld%s", (long)s_score, MJT_SCORE_UNIT);
-    s_ui.home_score = label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_CENTER, 0, -8, true);
+    s_ui.home_score = label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_CENTER, 0, 0, true);
 
-    s_ui.home_name = label_new(card, s_name, MJ_COL_DIM,
-                               LV_ALIGN_BOTTOM_MID, 0, -10, false);
-
+    /* 三菜单项(D6/R3):统一深卡 + 金框焦点;焦点指示全靠 LV_STATE_FOCUSED,
+     * 不再给"给分"静态金底(静态金底正是"焦点不移动"观感的根源)。 */
     static const char *const entries[3] = { MJT_GIVE, MJT_ADJUST, MJT_SETTINGS };
     lv_obj_t *focus[MJ_FOCUS_MAX];
     for (int i = 0; i < 3; i++) {
-        int y = 160 + i * (MJ_BTN_H + MJ_GAP);
-        bool gold = (i == 0);
-        lv_obj_t *btn = card_new(s_scr, MJ_MARGIN, y, 216, MJ_BTN_H, gold, true);
+        int y = MJ_MENU_Y + i * MJ_MENU_STEP;
+        lv_obj_t *btn = card_new(s_scr, MJ_MARGIN, y, 216, MJ_MENU_H, false, true);
         lv_obj_t *lbl = label_new(btn, entries[i], MJ_COL_TEXT, -1, 0, 0, false);
         lv_obj_center(lbl);
         focus[i] = btn;
     }
     focus_setup(focus, 3, 0);
+
+    /* 电量(R2):建页即刷一次,此后 5s 周期刷;定时器由 timers_delete_all 统一回收 */
+    ui_refresh_battery();
+    s_t_battery = lv_timer_create(cb_battery_tick, MJ_BATTERY_MS, NULL);
     s_state = PG_HOME;
 }
 
@@ -542,7 +596,7 @@ static void build_compute(void)
     timers_delete_all();
     show_screen(screen_new());
 
-    label_new(s_scr, MJT_GIVE, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_MARGIN, 14, false);
+    label_new(s_scr, MJT_GIVE, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_MARGIN, 8, false);
 
     s_han = 1;
     s_fu = 30;
@@ -564,9 +618,10 @@ static void build_compute(void)
         lv_obj_set_style_border_width(bar, 0, 0);
         lv_obj_set_style_radius(bar, 0, 0);
 
+        /* 行高 40、字行高 24:y=8 垂直居中 */
         label_new(card, comp_row_title(logical), MJ_COL_DIM,
-                  LV_ALIGN_TOP_LEFT, 10, 3, false);
-        lv_obj_t *val = label_new(card, "", MJ_COL_TEXT, LV_ALIGN_TOP_LEFT, 122, 3, false);
+                  LV_ALIGN_TOP_LEFT, 10, 8, false);
+        lv_obj_t *val = label_new(card, "", MJ_COL_TEXT, LV_ALIGN_TOP_LEFT, 122, 8, false);
         lv_obj_set_width(val, 84);
         lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
         s_ui.comp_value[logical] = val;
@@ -574,14 +629,14 @@ static void build_compute(void)
         s_ui.comp_bar[logical] = bar;
     }
 
-    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, 34,
+    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, MJ_SEND_BTN_H,
                               true, true);
     lv_obj_t *send_lbl = label_new(s_ui.comp_send, MJT_TAP_SEND, MJ_COL_TEXT, -1, 0, 0, false);
     lv_obj_center(send_lbl);
 
-    lv_obj_t *pay_bar = card_new(s_scr, MJ_MARGIN, MJ_PAY_Y, 216, MJ_ROW_H, false, false);
-    label_new(pay_bar, MJT_TO_PAY, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 10, 3, false);
-    lv_obj_t *pay = label_new(pay_bar, "", MJ_COL_GOLD, LV_ALIGN_TOP_LEFT, 122, 3, false);
+    lv_obj_t *pay_bar = card_new(s_scr, MJ_MARGIN, MJ_PAY_Y, 216, MJ_PAY_H, false, false);
+    label_new(pay_bar, MJT_TO_PAY, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 10, 2, false);
+    lv_obj_t *pay = label_new(pay_bar, "", MJ_COL_GOLD, LV_ALIGN_TOP_LEFT, 122, 2, false);
     lv_obj_set_width(pay, 84);
     lv_obj_set_style_text_align(pay, LV_TEXT_ALIGN_RIGHT, 0);
     s_ui.comp_pay = pay;
@@ -1254,6 +1309,14 @@ static void cb_breathe_tick(lv_timer_t *timer)
             lv_obj_set_style_opa(s_ui.send_bar[i], opa, 0);
         }
     }
+}
+
+/* HOME 电量刷新:纯视觉刷新,与呼吸条同理直接在 LVGL 上下文完成,
+ * 不触碰页面状态;soc 读取为 ~1ms I2C,5s 一次负载可忽略。 */
+static void cb_battery_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    ui_refresh_battery();
 }
 
 /* ───────────────────────── 事件桥(mj_transfer 回调:T4 worker 上下文) ───────────────────────── */
