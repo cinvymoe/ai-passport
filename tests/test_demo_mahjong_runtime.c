@@ -1,0 +1,311 @@
+// tests/test_demo_mahjong_runtime.c —— T6b:麻将页面 runtime 测试。
+// 结构严格仿 tests/test_demo_wifi_runtime.c / test_demo_audio_runtime.c:
+// 单 TU 并入 demo_runtime.c、页面桩与 main 下源;esp_wifi/esp_now 以带
+// 存活断言的桩实现覆盖(本文件);测试静态名一律用 mjrt_ 前缀,避免与
+// demo_runtime.c(test_*)、demo_mahjong.c(s_*)、mahjong_transfer.c(s_active)
+// 的静态名合并。
+#include "demo_stubs/demo_runtime.c"
+#include "demo_stubs/mj_page_stubs.h"
+
+#include "../main/mahjong_score.c"
+#include "../main/mahjong_proto.c"
+#include "../main/mahjong_store.c"
+#include "../main/mahjong_transfer.c"
+#include "../main/demo_mahjong.c"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ───────────── esp_wifi 桩实现(存活断言,仿 wifi runtime 测试) ───────────── */
+static bool mjrt_wifi_live, mjrt_wifi_running;
+
+esp_err_t esp_wifi_init(const wifi_init_config_t *cfg) {
+    (void)cfg;
+    assert(!mjrt_wifi_live);
+    mjrt_wifi_live = true;
+    return ESP_OK;
+}
+esp_err_t esp_wifi_deinit(void) {
+    assert(mjrt_wifi_live && !mjrt_wifi_running);
+    mjrt_wifi_live = false;
+    return ESP_OK;
+}
+esp_err_t esp_wifi_set_storage(int storage) { (void)storage; assert(mjrt_wifi_live); return ESP_OK; }
+esp_err_t esp_wifi_set_mode(int mode) { (void)mode; assert(mjrt_wifi_live); return ESP_OK; }
+esp_err_t esp_wifi_set_channel(uint8_t primary, wifi_second_chan_t second) {
+    (void)primary; (void)second;
+    assert(mjrt_wifi_live);
+    return ESP_OK;
+}
+esp_err_t esp_wifi_start(void) {
+    assert(mjrt_wifi_live && !mjrt_wifi_running);
+    mjrt_wifi_running = true;
+    return ESP_OK;
+}
+esp_err_t esp_wifi_stop(void) { assert(mjrt_wifi_running); mjrt_wifi_running = false; return ESP_OK; }
+
+/* ───────────── esp_now 桩实现(存活 + 收发捕获) ───────────── */
+static bool mjrt_espnow_live, mjrt_peer_live;
+static esp_now_recv_cb_t mjrt_recv_cb;
+static esp_now_send_cb_t mjrt_send_cb;
+static unsigned mjrt_sends;
+static mj_frame_t mjrt_last_sent;
+
+esp_err_t esp_now_init(void) {
+    assert(!mjrt_espnow_live && mjrt_wifi_running);
+    mjrt_espnow_live = true;
+    return ESP_OK;
+}
+esp_err_t esp_now_deinit(void) {
+    assert(mjrt_espnow_live);
+    mjrt_espnow_live = false;
+    mjrt_peer_live = false;
+    mjrt_recv_cb = NULL;
+    mjrt_send_cb = NULL;
+    return ESP_OK;
+}
+esp_err_t esp_now_register_recv_cb(esp_now_recv_cb_t cb) {
+    assert(mjrt_espnow_live && !mjrt_recv_cb);
+    mjrt_recv_cb = cb;
+    return ESP_OK;
+}
+esp_err_t esp_now_unregister_recv_cb(void) {
+    assert(mjrt_espnow_live && mjrt_recv_cb);
+    mjrt_recv_cb = NULL;
+    return ESP_OK;
+}
+esp_err_t esp_now_register_send_cb(esp_now_send_cb_t cb) {
+    assert(mjrt_espnow_live && !mjrt_send_cb);
+    mjrt_send_cb = cb;
+    return ESP_OK;
+}
+esp_err_t esp_now_unregister_send_cb(void) {
+    assert(mjrt_espnow_live && mjrt_send_cb);
+    mjrt_send_cb = NULL;
+    return ESP_OK;
+}
+esp_err_t esp_now_add_peer(const esp_now_peer_info_t *peer) {
+    assert(mjrt_espnow_live && !mjrt_peer_live);
+    for (int i = 0; i < 6; i++) assert(peer->peer_addr[i] == 0xFF);
+    mjrt_peer_live = true;
+    return ESP_OK;
+}
+esp_err_t esp_now_del_peer(const uint8_t *peer_addr) {
+    (void)peer_addr;
+    assert(mjrt_peer_live);
+    mjrt_peer_live = false;
+    return ESP_OK;
+}
+esp_err_t esp_now_send(const uint8_t *peer_addr, const uint8_t *data, size_t len) {
+    (void)peer_addr;
+    assert(mjrt_espnow_live && mjrt_peer_live && data && len > 0 && len <= 30);
+    assert(mj_frame_decode(data, len, &mjrt_last_sent));
+    mjrt_sends++;
+    return ESP_OK;
+}
+
+/* ───────────── 测试驱动小工具 ───────────── */
+static wifi_pkt_rx_ctrl_t mjrt_rx;
+static esp_now_recv_info_t mjrt_info = { .src_addr = NULL, .des_addr = NULL,
+                                         .rx_ctrl = &mjrt_rx };
+
+/* transfer 环 → 页面回调 → 页面队列;页面任务出队消化后停在空队列。 */
+static void mjrt_pump(void)
+{
+    mj_dispatch_pending();
+    test_run_worker(s_page_task);
+}
+
+static void mjrt_inject(const mj_frame_t *frame, int8_t rssi)
+{
+    uint8_t buf[30];
+    size_t len = mj_frame_encode(frame, buf, sizeof(buf));
+    assert(len > 0);
+    mjrt_rx.rssi = rssi;
+    assert(mjrt_recv_cb);
+    mjrt_recv_cb(&mjrt_info, buf, (int)len);
+    mjrt_pump();
+}
+
+static void mjrt_key(bsp_btn_t btn)
+{
+    demo_mahjong_key(btn, BSP_BTN_CLICK); /* 仅入队 */
+    test_run_worker(s_page_task);
+}
+
+/* stop 需要两个串行握手(页面任务 QUIT、transfer worker STOP);
+ * demo_runtime 无法在宿主自动调度,按 audio 测试范式手动驱动。 */
+static void mjrt_stop_drain(void)
+{
+    esp_err_t err = demo_mahjong_stop(); /* 投 MJ_EV_QUIT,等待页面应答 */
+    if (err == ESP_ERR_TIMEOUT) {
+        test_run_worker(s_page_task);    /* 页面任务消费 QUIT、应答、驻留 */
+        err = demo_mahjong_stop();
+    }
+    if (err == ESP_ERR_TIMEOUT) {
+        assert(s_worker);                /* 页面已清,卡在 transfer 握手 */
+        test_run_worker(s_worker);       /* transfer worker 应答 STOP */
+        err = demo_mahjong_stop();
+    }
+    assert(err == ESP_OK);
+}
+
+static void mjrt_assert_clean(void)
+{
+    /* 页面句柄归零 */
+    assert(!s_queue && !s_page_task && !s_page_stopped);
+    assert(!s_page_active && !s_page_done && !s_transfer_started);
+    /* esp_now/esp_wifi 桩句柄均归零(= 均已 deinit) */
+    assert(!mjrt_wifi_live && !mjrt_wifi_running);
+    assert(!mjrt_espnow_live && !mjrt_peer_live);
+    assert(!mjrt_recv_cb && !mjrt_send_cb);
+    /* transfer 模块内部句柄归零 */
+    assert(!s_active && !s_worker && !s_stopped);
+    assert(!s_wifi_inited && !s_wifi_started && !s_espnow_inited);
+    assert(!s_recv_registered && !s_send_registered);
+    /* UI 遗留:定时器停尽、无屏无弹窗 */
+    assert(!s_t_offer && !s_t_timeout && !s_t_return && !s_t_commit);
+    assert(!s_t_flash && !s_t_blink && !s_t_breathe);
+    assert(!s_scr && !s_ui.popup);
+}
+
+/* enter → start(并驱动 REFRESH):返回后 score 为 NVS 中的值 */
+static void mjrt_boot(void)
+{
+    demo_mahjong_enter();
+    assert(s_state == PG_HOME && s_scr);
+    assert(demo_mahjong_start() == ESP_OK);
+    assert(s_queue && s_page_task && s_page_active && s_worker && s_active);
+    assert(mjrt_wifi_live && mjrt_wifi_running && mjrt_espnow_live && mjrt_peer_live);
+    test_run_worker(s_page_task);
+}
+
+static void mjrt_shutdown(void)
+{
+    mjrt_stop_drain();
+    demo_mahjong_exit();
+    mjrt_assert_clean();
+}
+
+int main(void)
+{
+    int32_t stored_score;
+    char stored_name[MJ_NAME_STORE_MAX + 1];
+    unsigned sends_before;
+
+    /* ── 1) 生命周期:enter/start/stop/exit 后句柄全归零;重复 start/stop 幂等 ── */
+    nvs_stub_reset();
+    nvs_stub_set_mac(0x24, 0x6F, 0x28, 0x7A, 0xAB, 0xCD);
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL);            /* 首次 load 自愈默认 30000 */
+    /* 默认名 "MJ-ABCD" 经 sanitize_name 规整('−' 不在 A-Z 0-9 集合) */
+    assert(strcmp(s_name, "MJ0ABCD") == 0);
+    assert(demo_mahjong_start() == ESP_ERR_INVALID_STATE); /* 重复 start 幂等 */
+
+    /* ── 2) 桩注入 OFFER(rssi=-40)触发弹窗 ── */
+    mj_frame_t offer = {
+        .type = MJ_FRAME_OFFER, .tid = 0x1111, .amount = 1000, .name = "PEER",
+    };
+    mjrt_inject(&offer, -40);
+    assert(s_ui.popup && s_popup_tid == 0x1111 && s_popup_amount == 1000);
+
+    /* ── 3) OK 路径:加分 + save + COMMITTED×3(桩 send 计数) ── */
+    sends_before = mjrt_sends;
+    mjrt_key(BSP_BTN_OK);
+    assert(!s_ui.popup && s_score == MJ_SCORE_INITIAL + 1000);
+    assert(mj_store_load(&stored_score, stored_name,
+                         sizeof(stored_name)) == ESP_OK);
+    assert(stored_score == MJ_SCORE_INITIAL + 1000); /* 已持久化 */
+    assert(s_t_commit);
+    cb_commit_tick(NULL); cb_commit_tick(NULL); cb_commit_tick(NULL);
+    assert(mjrt_sends == sends_before + 3);          /* 桩 send 计数 ×3 */
+    assert(mjrt_last_sent.type == MJ_FRAME_COMMITTED);
+    assert(mjrt_last_sent.tid == 0x1111 && mjrt_last_sent.amount == 1000);
+    assert(!s_t_commit);                             /* ×3 发完自毁 */
+
+    /* ── 4) 同 tid 二次 OFFER:去重,无新弹窗 ── */
+    mjrt_inject(&offer, -40);
+    assert(!s_ui.popup && s_score == MJ_SCORE_INITIAL + 1000);
+
+    /* ── 5) rssi=-70:过近阈值,不弹窗 ── */
+    mj_frame_t offer_far = {
+        .type = MJ_FRAME_OFFER, .tid = 0x2222, .amount = 500, .name = "PEER",
+    };
+    mjrt_inject(&offer_far, -70);
+    assert(!s_ui.popup && s_score == MJ_SCORE_INITIAL + 1000);
+
+    /* ── 6) 完整 stop/exit:句柄全归零;重复 stop 幂等 ── */
+    mjrt_stop_drain();
+    demo_mahjong_exit();
+    mjrt_assert_clean();
+    assert(demo_mahjong_stop() == ESP_OK); /* 二次 stop 空操作,仍 ESP_OK */
+    mjrt_assert_clean();
+
+    /* ── 7) stop 后再 enter/start 可用;store 保留上次入账 ── */
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL + 1000);     /* NVS 持久化生效 */
+    mjrt_shutdown();
+
+    /* ── 8) 算分集成向量 A:4番30符 子荣和 = 7700,COMPUTE→SENDING→COMMITTED 扣分 ── */
+    nvs_stub_reset();
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL);
+    mjrt_key(BSP_BTN_OK);                            /* HOME 给分 → COMPUTE */
+    assert(s_state == PG_COMPUTE && s_comp_rows == 5);
+    mjrt_key(BSP_BTN_OK);                            /* 番行进入调值 */
+    assert(s_value_mode);
+    mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN);
+    assert(s_han == 4);
+    mjrt_key(BSP_BTN_OK);                            /* 锁定 → 符行 */
+    assert(!s_value_mode && s_focus_idx == 1 && s_comp_rows == 5);
+    for (int i = 0; i < 4; i++) {                    /* 符/和了/对方/我方锁定直通 */
+        mjrt_key(BSP_BTN_OK); mjrt_key(BSP_BTN_OK);
+    }
+    assert(s_focus_idx == (int)s_comp_rows);         /* 焦点移交发送按钮 */
+    assert(s_han == 4 && s_fu == 30 && s_win == MJ_WIN_RON);
+    mjrt_key(BSP_BTN_OK);                            /* → SENDING */
+    assert(s_state == PG_SENDING && s_send_phase == SEND_WAIT);
+    assert(s_offer_frame.type == MJ_FRAME_OFFER);
+    assert(s_offer_frame.amount == 7700);            /* 30符4番子荣和页面路径算分 */
+
+    sends_before = mjrt_sends;
+    cb_offer_tick(NULL);                             /* 200ms 周期广播一拍 */
+    assert(mjrt_sends == sends_before + 1);
+    assert(mjrt_last_sent.tid == s_offer_frame.tid && mjrt_last_sent.amount == 7700);
+
+    mj_frame_t commit = {
+        .type = MJ_FRAME_COMMITTED,
+        .tid = s_offer_frame.tid, .amount = 7700, .name = "PEER",
+    };
+    mjrt_inject(&commit, -40);                       /* 本 tid 首个 COMMITTED */
+    assert(s_send_phase == SEND_SUCCESS);
+    assert(s_score == MJ_SCORE_INITIAL - 7700);      /* 扣分 */
+    assert(mj_store_load(&stored_score, stored_name,
+                         sizeof(stored_name)) == ESP_OK);
+    assert(stored_score == MJ_SCORE_INITIAL - 7700); /* 扣分已持久化 */
+    mjrt_shutdown();
+
+    /* ── 9) 算分集成向量 B(满贯档位):5番荣和子 = 8000,符行隐藏 ── */
+    nvs_stub_reset();
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL);
+    mjrt_key(BSP_BTN_OK);                            /* → COMPUTE */
+    mjrt_key(BSP_BTN_OK);                            /* 番行调值 */
+    assert(s_value_mode);
+    for (int i = 0; i < 4; i++) mjrt_key(BSP_BTN_DOWN); /* 1 → 5 */
+    assert(s_han == 5 && s_comp_rows == 4);          /* 符行整行隐藏 */
+    mjrt_key(BSP_BTN_OK);                            /* 锁定 → 和了行 */
+    assert(!s_value_mode && s_focus_idx == 1);
+    for (int i = 0; i < 3; i++) {                    /* 和了/对方/我方锁定直通 */
+        mjrt_key(BSP_BTN_OK); mjrt_key(BSP_BTN_OK);
+    }
+    assert(s_focus_idx == (int)s_comp_rows);
+    mjrt_key(BSP_BTN_OK);                            /* → SENDING */
+    assert(s_state == PG_SENDING);
+    assert(s_offer_frame.amount == 8000);            /* 档位查表:子荣和满贯 */
+    mjrt_shutdown();
+
+    puts("mahjong page runtime tests: PASS");
+    return 0;
+}

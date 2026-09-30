@@ -1,0 +1,1469 @@
+// main/demo_mahjong.c —— 日本麻将记分与近距划转页面(任务 T6)。
+//
+// 深色牌桌风独立 UI(240×320),不复用 demo 测试菜单的视觉壳。
+// 状态机:HOME / COMPUTE / SENDING(等待·成功·超时)/ 接收弹窗 / ADJUST / SETTINGS。
+//
+// 线程模型(契约):
+//   - 按键回调(demo_mahjong_key,main 输入任务上下文)仅入队;
+//   - mj_transfer 回调(T4 worker 任务上下文)仅把帧+rssi 入队,严禁碰 LVGL/阻塞;
+//   - 本页面专属任务 mj_page_task 消费事件队列,串行驱动状态机;
+//   - UI 更新一律持 bsp_lvgl_lock 短临界区;NVS 保存等慢操作在锁外完成;
+//   - lv_timer 只做两件事:非阻塞广播(mj_transfer_send)与投递超时/返回事件;
+//     纯视觉刷新(呼吸条/闪烁)直接在 LVGL 上下文完成,不触碰页面状态;
+//   - stop 先让页面任务应答退出,再持锁停尽全部 lv_timer/关弹窗,
+//     最后 mj_transfer_stop;删屏前保证无任何定时器/任务可达 UI。
+//
+// 字体契约:全部文案用 app_font_20;大数字/负号/亲/子/分 用 app_font_40。
+// app_font_40 不含 '+'(0x2B 不在其码点清单),弹窗金额的 '+' 由 20 号字标签承担。
+#include "demo.h"
+#include "demo_radio.h"
+#include "bsp_display.h"
+#include "mahjong_score.h"
+#include "mahjong_proto.h"
+#include "mahjong_store.h"
+#include "mahjong_transfer.h"
+#include "mahjong_text.h"
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lvgl.h"
+#include <stdio.h>
+#include <string.h>
+
+// esp_random.h 为 ESP-IDF 5.x 头;宿主测试(-Itests/demo_stubs)没有该头,
+// 此时自行声明(与 mahjong_store.c 对 esp_mac.h 的处理一致)。
+#if defined(__has_include)
+#if __has_include("esp_random.h")
+#include "esp_random.h"
+#define MJ_HAS_ESP_RANDOM_H 1
+#endif
+#endif
+#if !defined(MJ_HAS_ESP_RANDOM_H)
+uint32_t esp_random(void);
+#endif
+
+// 宿主桩(lv_font_t 为不透明结构)没有 LV_FONT_DECLARE;设备侧 lvgl.h 已定义。
+#ifndef LV_FONT_DECLARE
+#define LV_FONT_DECLARE(font_name) extern const lv_font_t font_name
+#endif
+LV_FONT_DECLARE(app_font_20);
+LV_FONT_DECLARE(app_font_40);
+
+/* 独立于 mahjong_transfer.c 的 TAG:runtime 测试会把两个源并作一个 TU 编译 */
+static const char *MJ_TAG = "demo_mahjong";
+
+/* ───────────────────────── 调色与布局(设计冻结) ───────────────────────── */
+
+#define MJ_COL_BG       0x1A1F2B
+#define MJ_COL_CARD     0x232A3A
+#define MJ_COL_CARD_HI  0x2B3448   /* 焦点:卡片亮一档 */
+#define MJ_COL_BORDER   0x313B52
+#define MJ_COL_GOLD     0xD9A441
+#define MJ_COL_GREEN    0x4CAF7D
+#define MJ_COL_RED      0xE06055
+#define MJ_COL_TEXT     0xF2F4F8
+#define MJ_COL_DIM      0x8A93A8
+#define MJ_COL_ON_GOLD  0x1A1F2B   /* 金底按钮上的深色文字/焦点描边 */
+
+#define MJ_SCREEN_W     240
+#define MJ_SCREEN_H     320
+#define MJ_MARGIN       12
+#define MJ_GAP          8
+#define MJ_RADIUS       8
+#define MJ_BORDER_W     1
+#define MJ_BTN_H        44
+#define MJ_ROW_H        28
+#define MJ_ROW_STEP     (MJ_ROW_H + MJ_GAP)   /* 行卡 28 + 间距 8 */
+#define MJ_ROWS_Y       46                    /* COMPUTE 首行 y */
+#define MJ_SEND_BTN_Y   228                   /* COMPUTE 发送按钮 y */
+#define MJ_PAY_Y        280                   /* COMPUTE 应付条 y */
+#define MJ_FOCUS_MS     150                   /* 焦点样式过渡 */
+#define MJ_UI_LOCK_MS   250
+#define MJ_STOP_TIMEOUT_MS 2000
+#define MJ_QUEUE_DEPTH  8
+#define MJ_PAGE_STACK   4096
+#define MJ_PAGE_PRIO    5
+#define MJ_OPA_COVER    255
+#define MJ_OPA_MASK     179                   /* 弹窗遮罩黑 70% */
+#define MJ_OPA_BREATHE  80                    /* 呼吸条低相位 */
+#define MJ_NAME_CELLS   MJ_NAME_STORE_MAX     /* 昵称 8 字符格 */
+
+/* ───────────────────────── 页面事件桥 ───────────────────────── */
+
+typedef enum {
+    MJ_EV_KEY = 0,       /* 按键(仅 CLICK;长按由 main 统一拦截回菜单) */
+    MJ_EV_FRAME,         /* mj_transfer 收帧(帧+rssi) */
+    MJ_EV_QUIT,          /* stop 唤醒页面任务退出 */
+    MJ_EV_REFRESH,       /* store_load 后刷新 HOME 分数/昵称 */
+    MJ_EV_SEND_TIMEOUT,  /* SENDING 10s 超时(lv_timer 投递) */
+    MJ_EV_SEND_DONE,     /* SENDING 成功 1.5s 自动回 HOME(lv_timer 投递) */
+} mj_ev_type_t;
+
+typedef struct {
+    mj_ev_type_t type;
+    bsp_btn_t btn;
+    bsp_btn_ev_t bev;
+    mj_transfer_event_t frame;
+} mj_page_event_t;
+
+/* ───────────────────────── 页面状态 ───────────────────────── */
+
+typedef enum { PG_HOME = 0, PG_COMPUTE, PG_SENDING, PG_ADJUST, PG_SETTINGS } pg_state_t;
+typedef enum { SEND_WAIT = 0, SEND_SUCCESS, SEND_TIMEOUT } send_phase_t;
+
+/* COMPUTE 逻辑行 */
+enum { MJR_HAN = 0, MJR_FU, MJR_WIN, MJR_OPP, MJR_ME, MJR_COUNT };
+
+static const uint16_t MJ_FU_CHOICES[] = { 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110 };
+#define MJ_FU_CHOICE_N (sizeof(MJ_FU_CHOICES) / sizeof(MJ_FU_CHOICES[0]))
+static const char MJ_NICK_CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+#define MJ_NICK_CHAR_N (sizeof(MJ_NICK_CHARS) - 1)
+
+static QueueHandle_t s_queue;
+static TaskHandle_t s_page_task;
+static SemaphoreHandle_t s_page_stopped;
+static volatile bool s_page_active;  /* 页面任务存活标志(命名避开 transfer 的 s_active,同一测试 TU 会合并)*/
+static bool s_page_done;              /* 页面任务已应答退出 */
+static bool s_transfer_started;       /* mj_transfer_start 成功守卫 */
+
+static pg_state_t s_state;
+static send_phase_t s_send_phase;
+
+/* 分数与昵称(页面任务私有;UI 刷新持锁读取) */
+static int32_t s_score;
+static char s_name[MJ_NAME_STORE_MAX + 1];
+
+/* COMPUTE 模型(页面任务私有) */
+static uint8_t s_han;
+static uint16_t s_fu;
+static mj_win_t s_win;
+static bool s_opp_parent;
+static bool s_me_parent;
+static bool s_value_mode;             /* true=调值态,false=浏览态 */
+static uint8_t s_comp_rows;           /* 可见行数(番≥5 时符行隐藏) */
+
+/* SENDING */
+static mj_frame_t s_offer_frame;      /* 200ms 周期广播的 OFFER */
+static bool s_commit_seen;            /* 本 tid 首个 COMMITTED 已受理 */
+static mj_frame_t s_commit_frame;     /* 弹窗确认后的 COMMITTED×3 */
+static int s_commit_left;
+
+/* SETTINGS */
+static char s_name_edit[MJ_NAME_STORE_MAX + 1];
+static uint8_t s_edit_idx;
+static bool s_editing;
+static bool s_reset_confirm;
+static bool s_blink_red;
+
+/* 焦点(LVGL 状态 + 过渡驱动;comp_refresh 每次重建) */
+#define MJ_FOCUS_MAX 9
+static lv_obj_t *s_focus_objs[MJ_FOCUS_MAX];
+static int s_focus_cnt;
+static int s_focus_idx;
+
+/* ───────────────────────── UI 对象登记 ───────────────────────── */
+
+static lv_obj_t *s_scr;               /* 当前屏根 */
+static struct {
+    /* HOME */
+    lv_obj_t *home_score;
+    lv_obj_t *home_name;
+    /* COMPUTE */
+    lv_obj_t *comp_card[MJR_COUNT];
+    lv_obj_t *comp_bar[MJR_COUNT];    /* 选中行金色左边条 4px */
+    lv_obj_t *comp_value[MJR_COUNT];
+    lv_obj_t *comp_send;
+    lv_obj_t *comp_pay;
+    /* SENDING */
+    lv_obj_t *send_amount;
+    lv_obj_t *send_bar[3];
+    lv_obj_t *send_wait;
+    lv_obj_t *send_closer;
+    lv_obj_t *send_result;
+    /* ADJUST */
+    lv_obj_t *adj_score;
+    /* SETTINGS */
+    lv_obj_t *set_cell[MJ_NAME_CELLS];
+    lv_obj_t *set_reset_val;
+    /* 接收弹窗遮罩根 */
+    lv_obj_t *popup;
+} s_ui;
+
+/* 弹窗业务数据(页面任务私有) */
+static uint32_t s_popup_tid;
+static int32_t s_popup_amount;
+
+/* ───────────────────────── lv_timer 登记簿 ───────────────────────── */
+
+static lv_timer_t *s_t_offer;    /* 200ms OFFER 广播 */
+static lv_timer_t *s_t_timeout;  /* 10s 未确认 */
+static lv_timer_t *s_t_return;   /* 成功 1.5s 回 HOME */
+static lv_timer_t *s_t_commit;   /* COMMITTED×3 @100ms */
+static lv_timer_t *s_t_flash;    /* ADJUST 分数闪 400ms */
+static lv_timer_t *s_t_blink;    /* 重置二次确认红闪 300ms */
+static lv_timer_t *s_t_breathe;  /* 呼吸条 300ms */
+static uint8_t s_breathe_phase;
+
+/* 全部 lv_timer 的删除必须在持锁区完成(删屏前停尽,见 stop/exit/切屏) */
+static void timer_kill(lv_timer_t **t)
+{
+    if (*t) {
+        lv_timer_delete(*t);
+        *t = NULL;
+    }
+}
+
+static void timers_delete_all(void)
+{
+    timer_kill(&s_t_offer);
+    timer_kill(&s_t_timeout);
+    timer_kill(&s_t_return);
+    timer_kill(&s_t_commit);
+    timer_kill(&s_t_flash);
+    timer_kill(&s_t_blink);
+    timer_kill(&s_t_breathe);
+}
+
+/* 前置声明(定义在后、先被引用的静态函数) */
+static void build_sending(void);
+static void cb_offer_tick(lv_timer_t *timer);
+static void cb_send_timeout_tick(lv_timer_t *timer);
+static void cb_return_tick(lv_timer_t *timer);
+static void cb_commit_tick(lv_timer_t *timer);
+static void cb_flash_tick(lv_timer_t *timer);
+static void cb_blink_tick(lv_timer_t *timer);
+static void cb_breathe_tick(lv_timer_t *timer);
+
+/* ───────────────────────── 样式表(静态,enter 时初始化一次) ───────────────────────── */
+
+static lv_style_transition_dsc_t st_trans;
+static lv_style_t st_card;        /* 普通卡:深底+1px 边框,文字 TEXT/20 号 */
+static lv_style_t st_card_focus;  /* 焦点:金边框+亮一档 */
+static lv_style_t st_gold;        /* 金底主按钮:深色文字 */
+static lv_style_t st_gold_focus;  /* 金底按钮焦点:深色描边(金底上金边不可见) */
+static bool s_styles_ready;
+
+static const lv_style_prop_t k_focus_props[] = {
+    LV_STYLE_BG_COLOR, LV_STYLE_BORDER_COLOR, (lv_style_prop_t)0,
+};
+
+static void styles_init(void)
+{
+    if (s_styles_ready) return;
+    lv_style_transition_dsc_init(&st_trans, k_focus_props, lv_anim_path_linear,
+                                 MJ_FOCUS_MS, 0, 0);
+
+    lv_style_init(&st_card);
+    lv_style_set_bg_color(&st_card, lv_color_hex(MJ_COL_CARD));
+    lv_style_set_bg_opa(&st_card, MJ_OPA_COVER);
+    lv_style_set_border_color(&st_card, lv_color_hex(MJ_COL_BORDER));
+    lv_style_set_border_width(&st_card, MJ_BORDER_W);
+    lv_style_set_radius(&st_card, MJ_RADIUS);
+    lv_style_set_text_color(&st_card, lv_color_hex(MJ_COL_TEXT));
+    lv_style_set_text_font(&st_card, &app_font_20);
+    lv_style_set_transition(&st_card, &st_trans);
+
+    lv_style_init(&st_card_focus);
+    lv_style_set_bg_color(&st_card_focus, lv_color_hex(MJ_COL_CARD_HI));
+    lv_style_set_border_color(&st_card_focus, lv_color_hex(MJ_COL_GOLD));
+    lv_style_set_transition(&st_card_focus, &st_trans);
+
+    lv_style_init(&st_gold);
+    lv_style_set_bg_color(&st_gold, lv_color_hex(MJ_COL_GOLD));
+    lv_style_set_bg_opa(&st_gold, MJ_OPA_COVER);
+    lv_style_set_border_color(&st_gold, lv_color_hex(MJ_COL_GOLD));
+    lv_style_set_border_width(&st_gold, MJ_BORDER_W);
+    lv_style_set_radius(&st_gold, MJ_RADIUS);
+    lv_style_set_text_color(&st_gold, lv_color_hex(MJ_COL_ON_GOLD));
+    lv_style_set_text_font(&st_gold, &app_font_20);
+    lv_style_set_transition(&st_gold, &st_trans);
+
+    lv_style_init(&st_gold_focus);
+    lv_style_set_border_color(&st_gold_focus, lv_color_hex(MJ_COL_ON_GOLD));
+    lv_style_set_transition(&st_gold_focus, &st_trans);
+
+    s_styles_ready = true;
+}
+
+/* ───────────────────────── 构建小工具(全部持锁调用) ───────────────────────── */
+
+static lv_obj_t *screen_new(void)
+{
+    lv_obj_t *scr = lv_obj_create(NULL);
+    lv_obj_set_size(scr, MJ_SCREEN_W, MJ_SCREEN_H);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(MJ_COL_BG), 0);
+    lv_obj_set_style_bg_opa(scr, MJ_OPA_COVER, 0);
+    lv_obj_set_style_border_width(scr, 0, 0);
+    lv_obj_set_style_radius(scr, 0, 0);
+    return scr;
+}
+
+static lv_obj_t *card_new(lv_obj_t *parent, int x, int y, int w, int h,
+                          bool gold, bool focusable)
+{
+    lv_obj_t *c = lv_obj_create(parent);
+    lv_obj_align(c, LV_ALIGN_TOP_LEFT, x, y);
+    lv_obj_set_size(c, w, h);
+    lv_obj_add_style(c, gold ? &st_gold : &st_card, 0);
+    if (focusable) {
+        lv_obj_add_style(c, gold ? &st_gold_focus : &st_card_focus, LV_STATE_FOCUSED);
+    }
+    return c;
+}
+
+static lv_obj_t *label_new(lv_obj_t *parent, const char *txt, uint32_t color,
+                           int align, int x, int y, bool big)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_obj_set_style_text_font(l, big ? &app_font_40 : &app_font_20, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    if (align >= 0) lv_obj_align(l, align, x, y);
+    if (txt) lv_label_set_text(l, txt);
+    return l;
+}
+
+static void focus_apply(void)
+{
+    for (int i = 0; i < s_focus_cnt; i++) {
+        if (i == s_focus_idx) lv_obj_add_state(s_focus_objs[i], LV_STATE_FOCUSED);
+        else lv_obj_remove_state(s_focus_objs[i], LV_STATE_FOCUSED);
+    }
+}
+
+static void focus_setup(lv_obj_t *const *objs, int cnt, int idx)
+{
+    s_focus_cnt = cnt > MJ_FOCUS_MAX ? MJ_FOCUS_MAX : cnt;
+    for (int i = 0; i < s_focus_cnt; i++) s_focus_objs[i] = objs[i];
+    s_focus_idx = idx;
+    focus_apply();
+}
+
+static void focus_move_wrap(int dir, int cycle_end)
+{
+    /* cycle_end:参与循环的条目数(发送按钮等尾部条目只在指定路径进入) */
+    if (cycle_end <= 0) return;
+    if (s_focus_idx >= cycle_end) s_focus_idx = 0;
+    s_focus_idx = (s_focus_idx + dir + cycle_end) % cycle_end;
+    focus_apply();
+}
+
+/* 焦点移动是纯 UI 操作:持短锁封装,供页面任务直接调用 */
+static void ui_focus_move(int dir, int cycle_end)
+{
+    if (!bsp_lvgl_lock(MJ_UI_LOCK_MS)) return;
+    focus_move_wrap(dir, cycle_end);
+    bsp_lvgl_unlock();
+}
+
+/* 切屏:删旧屏并清空全部旧屏对象登记(持锁调用) */
+static void show_screen(lv_obj_t *scr)
+{
+    if (s_scr) lv_obj_delete(s_scr);
+    memset(&s_ui, 0, sizeof(s_ui));
+    s_scr = scr;
+    lv_screen_load(scr);
+}
+
+/* ───────────────────────── 业务小工具 ───────────────────────── */
+
+static void save_or_log(void)
+{
+    esp_err_t err = mj_store_save(s_score, s_name);
+    if (err != ESP_OK) {
+        ESP_LOGE(MJ_TAG, "分数保存失败: %s", esp_err_to_name(err));
+    }
+}
+
+/* 载入后规整昵称:store 只接受 A-Z 0-9,默认名 "MJ-XXXX" 的 '-'
+ * 不在集合内,统一替换为 '0',保证后续每次 save 均合法。 */
+static void sanitize_name(void)
+{
+    for (size_t i = 0; i < MJ_NAME_STORE_MAX && s_name[i] != '\0'; i++) {
+        char c = s_name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) s_name[i] = '0';
+    }
+}
+
+static void post_event(const mj_page_event_t *e)
+{
+    if (s_queue) (void)xQueueSend(s_queue, e, 0);
+}
+
+/* 当前各屏分数标签统一刷新(持锁调用;允许部分为 NULL) */
+static void ui_refresh_score(void)
+{
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%ld%s", (long)s_score, MJT_SCORE_UNIT);
+    if (s_ui.home_score) lv_label_set_text(s_ui.home_score, buf);
+    if (s_ui.adj_score) lv_label_set_text(s_ui.adj_score, buf);
+    if (s_ui.send_result) lv_label_set_text(s_ui.send_result, buf);
+}
+
+/* ───────────────────────── HOME ───────────────────────── */
+
+static void build_home(void)
+{
+    timers_delete_all();
+    show_screen(screen_new());
+
+    label_new(s_scr, MJT_APP_TITLE, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_MARGIN, 14, false);
+
+    lv_obj_t *card = card_new(s_scr, MJ_MARGIN, 48, 216, 100, false, false);
+
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%ld%s", (long)s_score, MJT_SCORE_UNIT);
+    s_ui.home_score = label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_CENTER, 0, -8, true);
+
+    s_ui.home_name = label_new(card, s_name, MJ_COL_DIM,
+                               LV_ALIGN_BOTTOM_MID, 0, -10, false);
+
+    static const char *const entries[3] = { MJT_GIVE, MJT_ADJUST, MJT_SETTINGS };
+    lv_obj_t *focus[MJ_FOCUS_MAX];
+    for (int i = 0; i < 3; i++) {
+        int y = 160 + i * (MJ_BTN_H + MJ_GAP);
+        bool gold = (i == 0);
+        lv_obj_t *btn = card_new(s_scr, MJ_MARGIN, y, 216, MJ_BTN_H, gold, true);
+        lv_obj_t *lbl = label_new(btn, entries[i], MJ_COL_TEXT, -1, 0, 0, false);
+        lv_obj_center(lbl);
+        focus[i] = btn;
+    }
+    focus_setup(focus, 3, 0);
+    s_state = PG_HOME;
+}
+
+/* ───────────────────────── COMPUTE ───────────────────────── */
+
+static uint8_t comp_slot_of(uint8_t logical)
+{
+    /* 番≥5:符(MJR_FU)整行隐藏,其余顺序前移 */
+    if (s_han >= 5) {
+        switch (logical) {
+        case MJR_HAN: return 0;
+        case MJR_WIN: return 1;
+        case MJR_OPP: return 2;
+        case MJR_ME:  return 3;
+        default:      return 0xFF; /* 隐藏 */
+        }
+    }
+    return logical;
+}
+
+static const char *comp_row_title(uint8_t logical)
+{
+    /* 行标签只用冻结常量;'/' 为 ASCII 分隔符(和了行无专用常量) */
+    switch (logical) {
+    case MJR_HAN: return MJT_HAN;
+    case MJR_FU:  return MJT_FU;
+    case MJR_WIN: return MJT_RON "/" MJT_TSUMO;
+    case MJR_OPP: return MJT_OPP_PARENT;
+    default:      return MJT_ME_PARENT;
+    }
+}
+
+static void comp_value_text(uint8_t logical, char *buf, size_t cap)
+{
+    switch (logical) {
+    case MJR_HAN: snprintf(buf, cap, "< %u >", (unsigned)s_han); break;
+    case MJR_FU:  snprintf(buf, cap, "< %u >", (unsigned)s_fu); break;
+    case MJR_WIN: snprintf(buf, cap, "< %s >", s_win == MJ_WIN_RON ? MJT_RON : MJT_TSUMO); break;
+    case MJR_OPP: snprintf(buf, cap, "< %s >", s_opp_parent ? MJT_PARENT : MJT_CHILD); break;
+    default:      snprintf(buf, cap, "< %s >", s_me_parent ? MJT_PARENT : MJT_CHILD); break;
+    }
+}
+
+/* 行序重建 + 焦点表 + 选中条/值色/应付刷新(持锁调用) */
+static void comp_refresh(void)
+{
+    bool on_send = (s_focus_idx >= (int)s_comp_rows);
+
+    /* 重建焦点表:可见行按槽位序 + 发送按钮(符行显隐随番变化) */
+    lv_obj_t *focus[MJ_FOCUS_MAX];
+    int n = 0;
+    for (uint8_t logical = 0; logical < MJR_COUNT; logical++) {
+        uint8_t slot = comp_slot_of(logical);
+        if (slot >= s_comp_rows) {
+            /* 隐藏行移出屏外(父屏裁剪) */
+            lv_obj_align(s_ui.comp_card[logical], LV_ALIGN_TOP_LEFT, MJ_MARGIN,
+                         MJ_SCREEN_H + 40);
+            continue;
+        }
+        lv_obj_align(s_ui.comp_card[logical], LV_ALIGN_TOP_LEFT, MJ_MARGIN,
+                     MJ_ROWS_Y + slot * MJ_ROW_STEP);
+        focus[slot] = s_ui.comp_card[logical];
+        n++;
+    }
+    focus[n++] = s_ui.comp_send;
+    s_focus_cnt = n;
+    for (int i = 0; i < n; i++) s_focus_objs[i] = focus[i];
+
+    for (uint8_t logical = 0; logical < MJR_COUNT; logical++) {
+        uint8_t slot = comp_slot_of(logical);
+        if (slot >= s_comp_rows) continue;
+        bool selected = ((int)slot == s_focus_idx) && !on_send;
+        lv_obj_set_style_bg_color(s_ui.comp_bar[logical], lv_color_hex(
+                                      selected ? MJ_COL_GOLD : MJ_COL_CARD), 0);
+
+        char buf[24];
+        comp_value_text(logical, buf, sizeof(buf));
+        lv_label_set_text(s_ui.comp_value[logical], buf);
+        lv_obj_set_style_text_color(s_ui.comp_value[logical], lv_color_hex(
+                                        (selected && s_value_mode) ? MJ_COL_GOLD
+                                                                   : MJ_COL_TEXT), 0);
+    }
+    focus_apply();
+
+    const mj_score_input_t in = {
+        .han = s_han,
+        .fu = s_fu,
+        .win = s_win,
+        .winner_parent = s_opp_parent,
+        .sender_parent = s_me_parent,
+    };
+    int32_t pay = mj_payment(&in);
+    if (s_ui.comp_pay) {
+        if (pay < 0) lv_label_set_text(s_ui.comp_pay, "--");
+        else {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%ld", (long)pay);
+            lv_label_set_text(s_ui.comp_pay, buf);
+        }
+    }
+}
+
+static void build_compute(void)
+{
+    timers_delete_all();
+    show_screen(screen_new());
+
+    label_new(s_scr, MJT_GIVE, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_MARGIN, 14, false);
+
+    s_han = 1;
+    s_fu = 30;
+    s_win = MJ_WIN_RON;
+    s_opp_parent = false;
+    s_me_parent = false;
+    s_value_mode = false;
+    s_comp_rows = 5;
+    s_focus_idx = 0;
+
+    for (uint8_t logical = 0; logical < MJR_COUNT; logical++) {
+        lv_obj_t *card = card_new(s_scr, MJ_MARGIN, MJ_ROWS_Y + logical * MJ_ROW_STEP,
+                                  216, MJ_ROW_H, false, true);
+        lv_obj_t *bar = lv_obj_create(card);
+        lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_set_size(bar, 4, MJ_ROW_H);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(MJ_COL_CARD), 0);
+        lv_obj_set_style_bg_opa(bar, MJ_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_radius(bar, 0, 0);
+
+        label_new(card, comp_row_title(logical), MJ_COL_DIM,
+                  LV_ALIGN_TOP_LEFT, 10, 3, false);
+        lv_obj_t *val = label_new(card, "", MJ_COL_TEXT, LV_ALIGN_TOP_LEFT, 122, 3, false);
+        lv_obj_set_width(val, 84);
+        lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+        s_ui.comp_value[logical] = val;
+        s_ui.comp_card[logical] = card;
+        s_ui.comp_bar[logical] = bar;
+    }
+
+    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, MJ_BTN_H,
+                              true, true);
+    lv_obj_t *send_lbl = label_new(s_ui.comp_send, MJT_TAP_SEND, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(send_lbl);
+
+    lv_obj_t *pay_bar = card_new(s_scr, MJ_MARGIN, MJ_PAY_Y, 216, MJ_ROW_H, false, false);
+    label_new(pay_bar, MJT_TO_PAY, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 10, 3, false);
+    lv_obj_t *pay = label_new(pay_bar, "", MJ_COL_GOLD, LV_ALIGN_TOP_LEFT, 122, 3, false);
+    lv_obj_set_width(pay, 84);
+    lv_obj_set_style_text_align(pay, LV_TEXT_ALIGN_RIGHT, 0);
+    s_ui.comp_pay = pay;
+
+    comp_refresh();
+    s_state = PG_COMPUTE;
+}
+
+/* 值循环:非法项跳过(符依 mj_fu_valid;20 符仅自摸、25 符仅 2..4 番) */
+static void comp_step_value(uint8_t logical, int dir)
+{
+    switch (logical) {
+    case MJR_HAN: {
+        int v = (int)s_han + dir;
+        if (v > 13) v = 1;
+        if (v < 1) v = 13;
+        s_han = (uint8_t)v;
+        break;
+    }
+    case MJR_FU: {
+        int cur = 0;
+        for (size_t i = 0; i < MJ_FU_CHOICE_N; i++) {
+            if (MJ_FU_CHOICES[i] == s_fu) cur = (int)i;
+        }
+        for (int step = 1; step <= (int)MJ_FU_CHOICE_N; step++) {
+            int i = (cur + dir * step + (int)MJ_FU_CHOICE_N) % (int)MJ_FU_CHOICE_N;
+            uint16_t cand = MJ_FU_CHOICES[i];
+            if (mj_fu_valid(cand, s_han, s_win)) {
+                s_fu = cand;
+                break;
+            }
+        }
+        break;
+    }
+    case MJR_WIN: s_win = (s_win == MJ_WIN_RON) ? MJ_WIN_TSUMO : MJ_WIN_RON; break;
+    case MJR_OPP: s_opp_parent = !s_opp_parent; break;
+    default:      s_me_parent = !s_me_parent; break;
+    }
+}
+
+static void comp_enter_send(void)
+{
+    const mj_score_input_t in = {
+        .han = s_han,
+        .fu = s_fu,
+        .win = s_win,
+        .winner_parent = s_opp_parent,
+        .sender_parent = s_me_parent,
+    };
+    int32_t pay = mj_payment(&in);
+    if (pay <= 0) return; /* 输入恒合法,防御性兜底 */
+
+    memset(&s_offer_frame, 0, sizeof(s_offer_frame));
+    s_offer_frame.type = MJ_FRAME_OFFER;
+    s_offer_frame.tid = esp_random();
+    s_offer_frame.amount = pay;
+    strncpy(s_offer_frame.name, s_name, MJ_NAME_MAX);
+    s_offer_frame.name[MJ_NAME_MAX] = '\0';
+
+    s_commit_seen = false;
+    s_send_phase = SEND_WAIT;
+
+    if (!bsp_lvgl_lock(MJ_UI_LOCK_MS)) return;
+    build_sending();
+    s_t_offer = lv_timer_create(cb_offer_tick, 200, NULL);
+    s_t_timeout = lv_timer_create(cb_send_timeout_tick, 10000, NULL);
+    s_t_breathe = lv_timer_create(cb_breathe_tick, 300, NULL);
+    bsp_lvgl_unlock();
+}
+
+static void comp_key(bsp_btn_t btn)
+{
+    bool on_send = (s_focus_idx >= (int)s_comp_rows);
+    uint8_t logical = MJR_ME;
+
+    if (!on_send) {
+        /* 焦点槽位 → 逻辑行 */
+        for (uint8_t l = 0; l < MJR_COUNT; l++) {
+            if (comp_slot_of(l) == s_focus_idx) logical = l;
+        }
+    }
+
+    switch (btn) {
+    case BSP_BTN_UP:
+    case BSP_BTN_DOWN: {
+        int dir = (btn == BSP_BTN_DOWN) ? 1 : -1;
+        if (on_send) {
+            if (dir < 0) { /* 从发送按钮向上回到最后一行 */
+                s_focus_idx = (int)s_comp_rows - 1;
+                s_value_mode = false;
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    comp_refresh();
+                    bsp_lvgl_unlock();
+                }
+            }
+        } else if (s_value_mode) {
+            comp_step_value(logical, dir);
+            if (logical == MJR_HAN) {
+                /* 番变化可能隐藏符行:行数与焦点槽位随之调整 */
+                uint8_t rows = (s_han >= 5) ? 4 : 5;
+                if (rows != s_comp_rows) {
+                    s_comp_rows = rows;
+                    if (s_focus_idx >= (int)rows) s_focus_idx = (int)rows - 1;
+                }
+            }
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                comp_refresh();
+                bsp_lvgl_unlock();
+            }
+        } else {
+            ui_focus_move(dir, (int)s_comp_rows);
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                comp_refresh();
+                bsp_lvgl_unlock();
+            }
+        }
+        break;
+    }
+    case BSP_BTN_OK:
+        if (on_send) {
+            comp_enter_send();
+        } else if (s_value_mode) {
+            /* 锁定本行:末行锁定后焦点移交发送按钮 */
+            s_value_mode = false;
+            s_focus_idx = (s_focus_idx + 1 >= (int)s_comp_rows) ? (int)s_comp_rows
+                                                                : s_focus_idx + 1;
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                comp_refresh();
+                bsp_lvgl_unlock();
+            }
+        } else {
+            s_value_mode = true;
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                comp_refresh();
+                bsp_lvgl_unlock();
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ───────────────────────── SENDING ───────────────────────── */
+
+static void build_sending(void)
+{
+    timers_delete_all();
+    show_screen(screen_new());
+
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%ld", (long)s_offer_frame.amount);
+    s_ui.send_amount = label_new(s_scr, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 64, true);
+
+    static const int heights[3] = { 16, 24, 32 };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *bar = lv_obj_create(s_scr);
+        lv_obj_set_size(bar, 8, heights[i]);
+        lv_obj_align(bar, LV_ALIGN_CENTER, (i - 1) * 16, 10);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(MJ_COL_GOLD), 0);
+        lv_obj_set_style_bg_opa(bar, MJ_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_radius(bar, 4, 0);
+        lv_obj_set_style_opa(bar, MJ_OPA_BREATHE, 0);
+        s_ui.send_bar[i] = bar;
+    }
+
+    s_ui.send_wait = label_new(s_scr, MJT_WAIT_PEER, MJ_COL_TEXT,
+                               LV_ALIGN_TOP_MID, 0, 204, false);
+    s_ui.send_closer = label_new(s_scr, MJT_MOVE_CLOSER, MJ_COL_DIM,
+                                 LV_ALIGN_TOP_MID, 0, 236, false);
+    s_focus_cnt = 0;
+    s_state = PG_SENDING;
+}
+
+static void sending_show_result(bool success)
+{
+    /* 持锁调用:删呼吸条与提示行,结果文案+新分数 */
+    for (int i = 0; i < 3; i++) {
+        if (s_ui.send_bar[i]) {
+            lv_obj_delete(s_ui.send_bar[i]);
+            s_ui.send_bar[i] = NULL;
+        }
+    }
+    if (s_ui.send_closer) {
+        lv_obj_delete(s_ui.send_closer);
+        s_ui.send_closer = NULL;
+    }
+    if (s_ui.send_wait) {
+        lv_label_set_text(s_ui.send_wait, success ? MJT_SUCCESS : MJT_TIMEOUT);
+        lv_obj_set_style_text_color(s_ui.send_wait,
+                                    lv_color_hex(success ? MJ_COL_GOLD : MJ_COL_RED), 0);
+    }
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%ld%s", (long)s_score, MJT_SCORE_UNIT);
+    s_ui.send_result = label_new(s_scr, buf, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 238, true);
+}
+
+static void handle_send_timeout(void)
+{
+    if (s_state != PG_SENDING || s_send_phase != SEND_WAIT) return;
+    s_send_phase = SEND_TIMEOUT;
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        timer_kill(&s_t_offer);
+        timer_kill(&s_t_breathe);
+        sending_show_result(false);
+        bsp_lvgl_unlock();
+    }
+}
+
+static void handle_send_committed(void)
+{
+    s_commit_seen = true;
+    s_send_phase = SEND_SUCCESS;
+    s_score -= s_offer_frame.amount;
+    save_or_log();
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        timer_kill(&s_t_offer);
+        timer_kill(&s_t_timeout);
+        timer_kill(&s_t_breathe);
+        sending_show_result(true);
+        s_t_return = lv_timer_create(cb_return_tick, 1500, NULL);
+        bsp_lvgl_unlock();
+    }
+}
+
+/* ───────────────────────── 接收弹窗 ───────────────────────── */
+
+static void popup_build(const char *peer_name, int32_t amount)
+{
+    if (!s_scr || s_ui.popup) return;
+
+    /* 全屏遮罩黑 70% */
+    lv_obj_t *mask = lv_obj_create(s_scr);
+    lv_obj_align(mask, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(mask, MJ_SCREEN_W, MJ_SCREEN_H);
+    lv_obj_set_style_bg_color(mask, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(mask, MJ_OPA_MASK, 0);
+    lv_obj_set_style_border_width(mask, 0, 0);
+    lv_obj_set_style_radius(mask, 0, 0);
+    s_ui.popup = mask;
+
+    lv_obj_t *card = card_new(mask, MJ_MARGIN, 76, 216, 168, false, false);
+
+    label_new(card, MJT_RECV_TITLE, MJ_COL_DIM, LV_ALIGN_TOP_MID, 0, 8, false);
+
+    char line[32];
+    snprintf(line, sizeof(line), "%s %.16s", MJT_FROM, peer_name);
+    label_new(card, line, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 36, false);
+
+    /* app_font_40 无 '+' 码点:加号用 20 号字标签,金额数字用 40 号字标签 */
+    label_new(card, "+", MJ_COL_GREEN, LV_ALIGN_TOP_LEFT, 56, 76, false);
+    char amt[16];
+    snprintf(amt, sizeof(amt), "%ld", (long)amount);
+    lv_obj_t *amt_lbl = label_new(card, amt, MJ_COL_GREEN, LV_ALIGN_TOP_LEFT, 74, 64, true);
+    lv_obj_set_width(amt_lbl, 134);
+
+    lv_obj_t *left = card_new(card, 0, 112, 102, MJ_BTN_H, false, false);
+    lv_obj_t *llbl = label_new(left, MJT_IGNORE, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(llbl);
+    lv_obj_t *right = card_new(card, 114, 112, 102, MJ_BTN_H, true, false);
+    lv_obj_t *rlbl = label_new(right, MJT_OK, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(rlbl);
+}
+
+static void popup_close(void)
+{
+    /* 持锁调用 */
+    if (s_ui.popup) {
+        lv_obj_delete(s_ui.popup);
+        s_ui.popup = NULL;
+    }
+}
+
+static void popup_accept(void)
+{
+    s_score += s_popup_amount;
+    save_or_log();
+
+    memset(&s_commit_frame, 0, sizeof(s_commit_frame));
+    s_commit_frame.type = MJ_FRAME_COMMITTED;
+    s_commit_frame.tid = s_popup_tid;
+    s_commit_frame.amount = s_popup_amount;
+    strncpy(s_commit_frame.name, s_name, MJ_NAME_MAX);
+    s_commit_frame.name[MJ_NAME_MAX] = '\0';
+    s_commit_left = 3;
+
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        popup_close();
+        s_t_commit = lv_timer_create(cb_commit_tick, 100, NULL); /* 一次性×3 */
+        ui_refresh_score();
+        bsp_lvgl_unlock();
+    }
+}
+
+/* ───────────────────────── ADJUST ───────────────────────── */
+
+static void build_adjust(void)
+{
+    timers_delete_all();
+    show_screen(screen_new());
+
+    label_new(s_scr, MJT_ADJUST, MJ_COL_DIM, LV_ALIGN_TOP_MID, 0, 14, false);
+
+    lv_obj_t *back = card_new(s_scr, MJ_MARGIN, 10, 64, 28, false, true);
+    lv_obj_t *blbl = label_new(back, MJT_IGNORE, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(blbl);
+
+    lv_obj_t *card = card_new(s_scr, MJ_MARGIN, 46, 216, 90, false, false);
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%ld%s", (long)s_score, MJT_SCORE_UNIT);
+    s_ui.adj_score = label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_CENTER, 0, 0, true);
+
+    static const char *const signs[4] = { "+1000", "-1000", "+100", "-100" };
+    lv_obj_t *focus[MJ_FOCUS_MAX];
+    focus[0] = back;
+    for (int i = 0; i < 4; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        lv_obj_t *btn = card_new(s_scr, MJ_MARGIN + col * 112, 150 + row * 56,
+                                 104, MJ_BTN_H, false, true);
+        lv_obj_t *lbl = label_new(btn, signs[i], MJ_COL_TEXT, -1, 0, 0, false);
+        lv_obj_center(lbl);
+        focus[i + 1] = btn;
+    }
+    focus_setup(focus, 5, 1);
+    s_state = PG_ADJUST;
+}
+
+static void adjust_key(bsp_btn_t btn)
+{
+    static const int32_t k_deltas[4] = { +1000, -1000, +100, -100 };
+
+    switch (btn) {
+    case BSP_BTN_UP:
+        ui_focus_move(-1, s_focus_cnt);
+        break;
+    case BSP_BTN_DOWN:
+        ui_focus_move(1, s_focus_cnt);
+        break;
+    case BSP_BTN_OK:
+        if (s_focus_idx == 0) {
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                build_home();
+                bsp_lvgl_unlock();
+            }
+        } else {
+            int32_t delta = k_deltas[s_focus_idx - 1];
+            s_score += delta; /* 允许负分 */
+            save_or_log();    /* NVS 写在锁外 */
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                ui_refresh_score();
+                if (s_ui.adj_score) { /* 闪 400ms 后由 lv_timer 复原金色 */
+                    lv_obj_set_style_text_color(s_ui.adj_score,
+                                                lv_color_hex(MJ_COL_TEXT), 0);
+                    s_t_flash = lv_timer_create(cb_flash_tick, 400, NULL);
+                }
+                bsp_lvgl_unlock();
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ───────────────────────── SETTINGS ───────────────────────── */
+
+static void settings_refresh_name(void)
+{
+    size_t len = strlen(s_name);
+    for (size_t i = 0; i < MJ_NAME_CELLS; i++) {
+        lv_obj_t *cell = s_ui.set_cell[i];
+        if (!cell) continue;
+        if (!s_editing && i >= len) {
+            lv_label_set_text(cell, "");
+            lv_obj_set_style_border_width(cell, 0, 0);
+            continue;
+        }
+        char c = s_editing ? s_name_edit[i] : s_name[i];
+        char txt[2] = { c, '\0' };
+        lv_label_set_text(cell, txt);
+        bool cur = s_editing && ((int)i == (int)s_edit_idx);
+        lv_obj_set_style_text_color(cell, lv_color_hex(cur ? MJ_COL_GOLD : MJ_COL_TEXT), 0);
+        /* 下划线/光标以边框模拟 */
+        lv_obj_set_style_border_width(cell, cur ? MJ_BORDER_W : 0, 0);
+        lv_obj_set_style_border_color(cell, lv_color_hex(MJ_COL_GOLD), 0);
+    }
+}
+
+static void settings_refresh_reset(void)
+{
+    if (s_ui.set_reset_val) {
+        lv_label_set_text(s_ui.set_reset_val, MJT_RESET_TO);
+        lv_obj_set_style_text_color(s_ui.set_reset_val,
+                                    lv_color_hex(s_reset_confirm ? MJ_COL_RED
+                                                                 : MJ_COL_TEXT), 0);
+    }
+}
+
+static void build_settings(void)
+{
+    timers_delete_all();
+    show_screen(screen_new());
+
+    label_new(s_scr, MJT_SETTINGS, MJ_COL_DIM, LV_ALIGN_TOP_MID, 0, 14, false);
+
+    lv_obj_t *back = card_new(s_scr, MJ_MARGIN, 10, 64, 28, false, true);
+    lv_obj_t *blbl = label_new(back, MJT_IGNORE, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(blbl);
+
+    lv_obj_t *name_card = card_new(s_scr, MJ_MARGIN, 46, 216, 52, false, true);
+    label_new(name_card, MJT_NICKNAME, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 10, 14, false);
+    for (int i = 0; i < MJ_NAME_CELLS; i++) {
+        lv_obj_t *cell = lv_label_create(name_card);
+        lv_obj_set_style_text_font(cell, &app_font_20, 0);
+        lv_obj_align(cell, LV_ALIGN_TOP_LEFT, 78 + i * 16, 14);
+        s_ui.set_cell[i] = cell;
+    }
+
+    lv_obj_t *reset_card = card_new(s_scr, MJ_MARGIN, 106, 216, 52, false, true);
+    label_new(reset_card, MJT_RESET, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 8, 14, false);
+    lv_obj_t *val = label_new(reset_card, MJT_RESET_TO, MJ_COL_TEXT,
+                              LV_ALIGN_TOP_LEFT, 92, 14, false);
+    lv_obj_set_width(val, 118);
+    lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+    s_ui.set_reset_val = val;
+
+    lv_obj_t *focus[MJ_FOCUS_MAX];
+    focus[0] = back;
+    focus[1] = name_card;
+    focus[2] = reset_card;
+    focus_setup(focus, 3, 1);
+
+    s_editing = false;
+    s_reset_confirm = false;
+    settings_refresh_name();
+    settings_refresh_reset();
+    s_state = PG_SETTINGS;
+}
+
+static void settings_enter_edit(void)
+{
+    memset(s_name_edit, 0, sizeof(s_name_edit));
+    size_t len = strlen(s_name);
+    for (size_t i = 0; i < MJ_NAME_STORE_MAX; i++) {
+        s_name_edit[i] = (i < len) ? s_name[i] : 'A';
+    }
+    s_editing = true;
+    s_edit_idx = 0;
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        settings_refresh_name();
+        bsp_lvgl_unlock();
+    }
+}
+
+static void settings_key(bsp_btn_t btn)
+{
+    switch (btn) {
+    case BSP_BTN_UP:
+    case BSP_BTN_DOWN: {
+        int dir = (btn == BSP_BTN_DOWN) ? 1 : -1;
+        if (s_editing) {
+            /* 逐字符编辑:UP/DOWN 改当前字符(A-Z 0-9 循环) */
+            const char *set = MJ_NICK_CHARS;
+            size_t n = MJ_NICK_CHAR_N;
+            int cur = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (set[i] == s_name_edit[s_edit_idx]) cur = (int)i;
+            }
+            int next = (cur + dir + (int)n) % (int)n;
+            s_name_edit[s_edit_idx] = set[next];
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                settings_refresh_name();
+                bsp_lvgl_unlock();
+            }
+        } else {
+            if (s_reset_confirm) { /* 二次确认中:UP/DOWN 取消 */
+                s_reset_confirm = false;
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    timer_kill(&s_t_blink);
+                    settings_refresh_reset();
+                    focus_move_wrap(dir, s_focus_cnt);
+                    bsp_lvgl_unlock();
+                }
+            } else {
+                ui_focus_move(dir, s_focus_cnt);
+            }
+        }
+        break;
+    }
+    case BSP_BTN_OK:
+        if (s_editing) {
+            if (s_edit_idx + 1 >= MJ_NAME_STORE_MAX) {
+                /* 末位 OK 退出编辑并保存 */
+                memcpy(s_name, s_name_edit, MJ_NAME_STORE_MAX);
+                s_name[MJ_NAME_STORE_MAX] = '\0';
+                s_editing = false;
+                save_or_log();
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    settings_refresh_name();
+                    bsp_lvgl_unlock();
+                }
+            } else {
+                s_edit_idx++;
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    settings_refresh_name();
+                    bsp_lvgl_unlock();
+                }
+            }
+        } else if (s_reset_confirm) {
+            /* 再 OK=执行重置 30000 并保存 */
+            s_reset_confirm = false;
+            s_score = MJ_SCORE_INITIAL;
+            save_or_log();
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                timer_kill(&s_t_blink);
+                settings_refresh_reset();
+                bsp_lvgl_unlock();
+            }
+        } else if (s_focus_idx == 0) {
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                build_home();
+                bsp_lvgl_unlock();
+            }
+        } else if (s_focus_idx == 1) {
+            settings_enter_edit();
+        } else {
+            /* 选中重置:进入二次确认,值红闪 */
+            s_reset_confirm = true;
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                settings_refresh_reset();
+                s_t_blink = lv_timer_create(cb_blink_tick, 300, NULL);
+                bsp_lvgl_unlock();
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ───────────────────────── 事件处理(页面任务上下文) ───────────────────────── */
+
+static void go_home(void)
+{
+    s_send_phase = SEND_WAIT;
+    s_commit_seen = false;
+    s_editing = false;
+    s_reset_confirm = false;
+    s_value_mode = false;
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        build_home();
+        bsp_lvgl_unlock();
+    }
+}
+
+static void handle_key(bsp_btn_t btn)
+{
+    /* 弹窗期间按键只服务弹窗 */
+    if (s_ui.popup) {
+        if (btn == BSP_BTN_UP) {
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                popup_close();
+                bsp_lvgl_unlock();
+            }
+        } else if (btn == BSP_BTN_OK) {
+            popup_accept();
+        }
+        return;
+    }
+
+    switch (s_state) {
+    case PG_HOME:
+        if (btn == BSP_BTN_UP) ui_focus_move(-1, s_focus_cnt);
+        else if (btn == BSP_BTN_DOWN) ui_focus_move(1, s_focus_cnt);
+        else if (btn == BSP_BTN_OK) {
+            if (s_focus_idx == 0) {
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    build_compute();
+                    bsp_lvgl_unlock();
+                }
+            } else if (s_focus_idx == 1) {
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    build_adjust();
+                    bsp_lvgl_unlock();
+                }
+            } else if (s_focus_idx == 2) {
+                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                    build_settings();
+                    bsp_lvgl_unlock();
+                }
+            }
+        }
+        break;
+    case PG_COMPUTE:
+        comp_key(btn);
+        break;
+    case PG_SENDING:
+        /* 等待中不响应;成功页等 1.5s 自动返回;超时页任意键回 HOME */
+        if (s_send_phase == SEND_TIMEOUT) go_home();
+        break;
+    case PG_ADJUST:
+        adjust_key(btn);
+        break;
+    case PG_SETTINGS:
+        settings_key(btn);
+        break;
+    default:
+        break;
+    }
+}
+
+static void handle_frame(const mj_transfer_event_t *ev)
+{
+    const mj_frame_t *f = &ev->frame;
+
+    if (f->type == MJ_FRAME_COMMITTED) {
+        if (s_state == PG_SENDING && s_send_phase == SEND_WAIT &&
+            !s_commit_seen && f->tid == s_offer_frame.tid) {
+            handle_send_committed(); /* 本 tid 首个 COMMITTED */
+        }
+        return;
+    }
+
+    /* OFFER:任意页面状态可收。弹窗期间不受理且不消耗去重槽:
+     * 发送端 200ms 重发 OFFER,弹窗关闭后重发仍可正常弹出。 */
+    if (s_ui.popup) return;
+    if (!mj_dedup_push(f->tid)) return;
+    if (!mj_rssi_close_enough(ev->rssi_dbm)) return;
+
+    s_popup_tid = f->tid;
+    s_popup_amount = f->amount;
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        popup_build(f->name, f->amount);
+        bsp_lvgl_unlock();
+    }
+}
+
+/* ───────────────────────── lv_timer 回调(LVGL 上下文) ───────────────────────── */
+
+static void cb_offer_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    (void)mj_transfer_send(&s_offer_frame); /* 非阻塞广播;失败由超时兜底 */
+}
+
+static void cb_send_timeout_tick(lv_timer_t *timer)
+{
+    mj_page_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.type = MJ_EV_SEND_TIMEOUT;
+    post_event(&e);
+    timer_kill(&s_t_timeout);
+    (void)timer;
+}
+
+static void cb_return_tick(lv_timer_t *timer)
+{
+    mj_page_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.type = MJ_EV_SEND_DONE;
+    post_event(&e);
+    timer_kill(&s_t_return);
+    (void)timer;
+}
+
+static void cb_commit_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_commit_left > 0) {
+        (void)mj_transfer_send(&s_commit_frame);
+        s_commit_left--;
+    }
+    if (s_commit_left == 0) timer_kill(&s_t_commit);
+}
+
+static void cb_flash_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_ui.adj_score) {
+        lv_obj_set_style_text_color(s_ui.adj_score, lv_color_hex(MJ_COL_GOLD), 0);
+    }
+    timer_kill(&s_t_flash);
+}
+
+static void cb_blink_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    s_blink_red = !s_blink_red;
+    if (s_ui.set_reset_val) {
+        lv_obj_set_style_text_color(s_ui.set_reset_val,
+                                    lv_color_hex(s_blink_red ? MJ_COL_RED
+                                                             : MJ_COL_TEXT), 0);
+    }
+}
+
+static void cb_breathe_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    s_breathe_phase++;
+    for (int i = 0; i < 3; i++) {
+        if (s_ui.send_bar[i]) {
+            uint8_t opa = ((s_breathe_phase + (uint8_t)i) & 1) ? MJ_OPA_BREATHE
+                                                               : MJ_OPA_COVER;
+            lv_obj_set_style_opa(s_ui.send_bar[i], opa, 0);
+        }
+    }
+}
+
+/* ───────────────────────── 事件桥(mj_transfer 回调:T4 worker 上下文) ───────────────────────── */
+
+static void mj_transfer_cb(const mj_transfer_event_t *ev, void *user)
+{
+    (void)user;
+    /* 严禁 LVGL/阻塞:拷贝入队即刻返回 */
+    mj_page_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.type = MJ_EV_FRAME;
+    e.frame = *ev;
+    post_event(&e);
+}
+
+/* ───────────────────────── 页面任务 ───────────────────────── */
+
+static void mj_page_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        mj_page_event_t e;
+        if (xQueueReceive(s_queue, &e, portMAX_DELAY) != pdTRUE) continue;
+        if (e.type == MJ_EV_QUIT || !s_page_active) break;
+        switch (e.type) {
+        case MJ_EV_KEY:          handle_key(e.btn); break;
+        case MJ_EV_FRAME:        handle_frame(&e.frame); break;
+        case MJ_EV_SEND_TIMEOUT: handle_send_timeout(); break;
+        case MJ_EV_SEND_DONE:
+            if (s_state == PG_SENDING && s_send_phase == SEND_SUCCESS) go_home();
+            break;
+        case MJ_EV_REFRESH: {
+            sanitize_name();
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                ui_refresh_score();
+                if (s_ui.home_name) lv_label_set_text(s_ui.home_name, s_name);
+                bsp_lvgl_unlock();
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    xSemaphoreGive(s_page_stopped);
+    for (;;) vTaskSuspend(NULL);
+}
+
+/* ───────────────────────── 生命周期入口 ───────────────────────── */
+
+void demo_mahjong_enter(void)
+{
+    /* main.c 持 LVGL 锁调用:建屏(HOME) */
+    styles_init();
+    s_state = PG_HOME;
+    s_send_phase = SEND_WAIT;
+    s_commit_seen = false;
+    s_editing = false;
+    s_reset_confirm = false;
+    s_value_mode = false;
+    s_score = MJ_SCORE_INITIAL;
+    s_name[0] = '\0';
+    build_home();
+}
+
+void demo_mahjong_exit(void)
+{
+    /* main.c 持 LVGL 锁调用;此前 stop 已停任务/定时器/传输 */
+    timers_delete_all();
+    popup_close();
+    if (s_scr) {
+        lv_obj_delete(s_scr);
+        s_scr = NULL;
+    }
+    memset(&s_ui, 0, sizeof(s_ui));
+    s_focus_cnt = 0;
+    s_state = PG_HOME;
+}
+
+esp_err_t demo_mahjong_start(void)
+{
+    if (s_queue || s_page_task || s_page_active) return ESP_ERR_INVALID_STATE;
+
+    s_queue = xQueueCreate(MJ_QUEUE_DEPTH, sizeof(mj_page_event_t));
+    if (!s_queue) return ESP_ERR_NO_MEM;
+    s_page_stopped = xSemaphoreCreateBinary();
+    if (!s_page_stopped) {
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    s_page_active = true;
+    s_page_done = false;
+    if (xTaskCreate(mj_page_task, "mj_page", MJ_PAGE_STACK, NULL,
+                    MJ_PAGE_PRIO, &s_page_task) != pdPASS) {
+        s_page_task = NULL;
+        s_page_active = false;
+        vSemaphoreDelete(s_page_stopped);
+        s_page_stopped = NULL;
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* 不持锁:radio → store → transfer(顺序为页面契约) */
+    esp_err_t err = demo_radio_nvs_prepare();
+    if (err == ESP_OK) err = demo_radio_network_prepare();
+    if (err == ESP_OK) err = mj_store_load(&s_score, s_name, sizeof(s_name));
+    if (err == ESP_OK) {
+        mj_page_event_t e;
+        memset(&e, 0, sizeof(e));
+        e.type = MJ_EV_REFRESH;
+        post_event(&e);
+        err = mj_transfer_start(mj_transfer_cb, NULL);
+    }
+    if (err != ESP_OK) {
+        demo_mahjong_stop(); /* 回滚本函数已创建的资源 */
+        return err;
+    }
+    s_transfer_started = true;
+    return ESP_OK;
+}
+
+esp_err_t demo_mahjong_stop(void)
+{
+    /* 1) 页面任务优雅退出(应答握手,参照 demo_audio) */
+    if (s_page_task && !s_page_done) {
+        s_page_active = false;
+        mj_page_event_t e;
+        memset(&e, 0, sizeof(e));
+        e.type = MJ_EV_QUIT;
+        post_event(&e);
+        if (!s_page_stopped ||
+            xSemaphoreTake(s_page_stopped, pdMS_TO_TICKS(MJ_STOP_TIMEOUT_MS)) != pdTRUE) {
+            ESP_LOGE(MJ_TAG, "页面任务退出握手超时;句柄保留,可重试 stop");
+            return ESP_ERR_TIMEOUT;
+        }
+        s_page_done = true;
+    }
+    if (s_page_task) {
+        vTaskDelete(s_page_task);
+        s_page_task = NULL;
+    }
+    if (s_queue) {
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+    }
+    if (s_page_stopped) {
+        vSemaphoreDelete(s_page_stopped);
+        s_page_stopped = NULL;
+    }
+    s_page_done = false;
+    s_page_active = false;
+
+    /* 2) 持短锁:停尽全部 lv_timer、关弹窗(此后无人可达 UI) */
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        timers_delete_all();
+        popup_close();
+        bsp_lvgl_unlock();
+    }
+
+    /* 3) 传输停止(内部有握手,不持 LVGL 锁) */
+    if (s_transfer_started) {
+        esp_err_t err = mj_transfer_stop();
+        if (err != ESP_OK) return err; /* ESP_ERR_TIMEOUT 可重试 */
+        s_transfer_started = false;
+    }
+    return ESP_OK;
+}
+
+void demo_mahjong_key(bsp_btn_t btn, bsp_btn_ev_t ev)
+{
+    /* 仅入队,处理在页面任务;长按由 main 统一拦截返回菜单 */
+    if (ev != BSP_BTN_CLICK) return;
+    mj_page_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.type = MJ_EV_KEY;
+    e.btn = btn;
+    e.bev = ev;
+    post_event(&e);
+}

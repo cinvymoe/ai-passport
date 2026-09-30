@@ -1,0 +1,169 @@
+#pragma once
+
+// Host-only LVGL incrementals + app font symbols for the mahjong page runtime
+// test (T6b). demo_test_stubs.h already *declares* the core widget API; this
+// header supplies the definitions demo_mahjong.c needs that no test TU
+// implements yet, plus the style/focus surface the page added.
+//
+// Definitions are weak (same pattern as tests/demo_stubs/nvs.h) so a test TU
+// may override individual ones. Include from at most one TU per test binary.
+
+#include "demo_test_stubs.h"
+
+/* ---- app fonts: real definitions live in assets/fonts on device ---- */
+const lv_font_t app_font_20 __attribute__((weak)) = { 0 };
+const lv_font_t app_font_40 __attribute__((weak)) = { 0 };
+
+/* ---- selectors / states / style props not covered by demo_test_stubs.h ---- */
+#define LV_ALIGN_CENTER 3
+#define LV_TEXT_ALIGN_RIGHT 1
+#define LV_STATE_FOCUSED 0x0008
+#define LV_STYLE_BG_COLOR 1
+#define LV_STYLE_BORDER_COLOR 2
+
+/* ---- style objects: parsed but otherwise ignored on the host ---- */
+typedef unsigned short lv_style_prop_t;
+typedef struct { int unused; } lv_style_t;
+typedef struct { int unused; } lv_style_transition_dsc_t;
+
+/* Real LVGL passes an animation path callback; the host has no animations. */
+#define lv_anim_path_linear ((const void *)0)
+
+__attribute__((weak)) void lv_style_init(lv_style_t *style) { (void)style; }
+__attribute__((weak)) void lv_style_set_bg_color(lv_style_t *style, uint32_t color)
+{
+    (void)style; (void)color;
+}
+__attribute__((weak)) void lv_style_set_bg_opa(lv_style_t *style, int opa)
+{
+    (void)style; (void)opa;
+}
+__attribute__((weak)) void lv_style_set_border_color(lv_style_t *style, uint32_t color)
+{
+    (void)style; (void)color;
+}
+__attribute__((weak)) void lv_style_set_border_width(lv_style_t *style, int width)
+{
+    (void)style; (void)width;
+}
+__attribute__((weak)) void lv_style_set_radius(lv_style_t *style, int radius)
+{
+    (void)style; (void)radius;
+}
+__attribute__((weak)) void lv_style_set_text_color(lv_style_t *style, uint32_t color)
+{
+    (void)style; (void)color;
+}
+__attribute__((weak)) void lv_style_set_text_font(lv_style_t *style, const lv_font_t *font)
+{
+    (void)style; (void)font;
+}
+__attribute__((weak)) void lv_style_set_transition(lv_style_t *style,
+    const lv_style_transition_dsc_t *dsc)
+{
+    (void)style; (void)dsc;
+}
+__attribute__((weak)) void lv_style_transition_dsc_init(lv_style_transition_dsc_t *dsc,
+    const lv_style_prop_t *props, const void *path_cb, unsigned time,
+    unsigned delay, void *user_data)
+{
+    (void)dsc; (void)props; (void)path_cb; (void)time; (void)delay; (void)user_data;
+}
+
+/* ---- object-level focus / style additions: no-ops ---- */
+__attribute__((weak)) void lv_obj_add_state(lv_obj_t *object, int state)
+{
+    (void)object; (void)state;
+}
+__attribute__((weak)) void lv_obj_remove_state(lv_obj_t *object, int state)
+{
+    (void)object; (void)state;
+}
+__attribute__((weak)) void lv_obj_add_style(lv_obj_t *object, const lv_style_t *style,
+                                            int selector)
+{
+    (void)object; (void)style; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_border_color(lv_obj_t *object, uint32_t color,
+                                                         int selector)
+{
+    (void)object; (void)color; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_bg_opa(lv_obj_t *object, int opa, int selector)
+{
+    (void)object; (void)opa; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_opa(lv_obj_t *object, int opa, int selector)
+{
+    (void)object; (void)opa; (void)selector;
+}
+
+/* ---- core widget API: demo_test_stubs.h declares these, but no test runtime
+ * ---- defines them yet (audio/wifi tests never build UI). Provide inert
+ * ---- implementations; every object maps to one sentinel so NULL checks in
+ * ---- the page code behave like live handles. ---- */
+static lv_obj_t test_lv_sentinel_object;
+static lv_timer_t test_lv_sentinel_timer;
+
+__attribute__((weak)) uint32_t lv_color_hex(uint32_t color) { return color; }
+__attribute__((weak)) lv_obj_t *lv_obj_create(lv_obj_t *parent)
+{
+    (void)parent;
+    return &test_lv_sentinel_object;
+}
+__attribute__((weak)) lv_obj_t *lv_label_create(lv_obj_t *parent)
+{
+    (void)parent;
+    return &test_lv_sentinel_object;
+}
+__attribute__((weak)) void lv_obj_set_size(lv_obj_t *object, int width, int height)
+{
+    (void)object; (void)width; (void)height;
+}
+__attribute__((weak)) void lv_obj_set_width(lv_obj_t *object, int width)
+{
+    (void)object; (void)width;
+}
+__attribute__((weak)) void lv_obj_set_style_radius(lv_obj_t *object, int radius, int selector)
+{
+    (void)object; (void)radius; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_bg_color(lv_obj_t *object, uint32_t color,
+                                                     int selector)
+{
+    (void)object; (void)color; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_border_width(lv_obj_t *object, int width,
+                                                         int selector)
+{
+    (void)object; (void)width; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_text_color(lv_obj_t *object, uint32_t color,
+                                                       int selector)
+{
+    (void)object; (void)color; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_text_align(lv_obj_t *object, int align,
+                                                       int selector)
+{
+    (void)object; (void)align; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_text_font(lv_obj_t *object,
+                                                      const lv_font_t *font, int selector)
+{
+    (void)object; (void)font; (void)selector;
+}
+__attribute__((weak)) void lv_obj_center(lv_obj_t *object) { (void)object; }
+__attribute__((weak)) void lv_obj_align(lv_obj_t *object, int align, int x, int y)
+{
+    (void)object; (void)align; (void)x; (void)y;
+}
+__attribute__((weak)) void lv_obj_delete(lv_obj_t *object) { (void)object; }
+__attribute__((weak)) void lv_screen_load(lv_obj_t *screen) { (void)screen; }
+__attribute__((weak)) lv_timer_t *lv_timer_create(void (*callback)(lv_timer_t *),
+                                                  unsigned period, void *data)
+{
+    (void)callback; (void)period; (void)data;
+    return &test_lv_sentinel_timer;
+}
+__attribute__((weak)) void lv_timer_delete(lv_timer_t *timer) { (void)timer; }

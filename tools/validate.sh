@@ -148,7 +148,7 @@ run_static_checks() {
         -o "${test_dir}/test_bsp_audio_recovery"
     "${test_dir}/test_bsp_audio_recovery"
     if [[ "${demo_present}" == 1 ]]; then
-        for demo in audio low_power ble wifi; do
+        for demo in audio low_power ble wifi mahjong; do
             "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
                 -ffunction-sections -fdata-sections -Itests/demo_stubs -Imain \
                 "tests/test_demo_${demo}_runtime.c" "${dead_strip_flag}" \
@@ -157,6 +157,7 @@ run_static_checks() {
         done
     fi
     PYTHONDONTWRITEBYTECODE=1 python3 tests/test_battery_profile.py
+    PYTHONDONTWRITEBYTECODE=1 python3 tests/test_mahjong_fonts.py
     if [[ "${demo_present}" == 1 ]]; then
         PYTHONDONTWRITEBYTECODE=1 python3 tests/test_deep_sleep_contract.py
         PYTHONDONTWRITEBYTECODE=1 python3 tests/test_key_wake_contract.py
