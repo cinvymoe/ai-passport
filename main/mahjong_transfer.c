@@ -165,8 +165,9 @@ esp_err_t mj_transfer_start(mj_transfer_cb_t cb, void *user)
     s_wifi_inited = true;
     if ((err = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK) goto fail;
     if ((err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK) goto fail;
-    if ((err = esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE)) != ESP_OK) goto fail;
+    /* IDF 真实语义:esp_wifi_set_channel 须在 esp_wifi_start 之后(设备实测事故修正) */
     if ((err = esp_wifi_start()) != ESP_OK) goto fail;
+    if ((err = esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE)) != ESP_OK) goto fail;
     s_wifi_started = true;
     if ((err = esp_now_init()) != ESP_OK) goto fail;
     s_espnow_inited = true;

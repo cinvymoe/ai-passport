@@ -36,6 +36,11 @@ esp_err_t esp_wifi_set_mode(int mode) { (void)mode; assert(mjrt_wifi_live); retu
 esp_err_t esp_wifi_set_channel(uint8_t primary, wifi_second_chan_t second) {
     (void)primary; (void)second;
     assert(mjrt_wifi_live);
+    /* 对齐真实 IDF:未 start 前设信道返回 ESP_ERR_WIFI_NOT_STARTED(事故回归防线) */
+#ifndef ESP_ERR_WIFI_NOT_STARTED
+#define ESP_ERR_WIFI_NOT_STARTED 0x3001 /* esp_err.h: ESP_ERR_WIFI_BASE(0x3000)+1 */
+#endif
+    if (!mjrt_wifi_running) return ESP_ERR_WIFI_NOT_STARTED;
     return ESP_OK;
 }
 esp_err_t esp_wifi_start(void) {
@@ -203,17 +208,14 @@ int main(void)
     assert(strcmp(s_name, "MJ0ABCD") == 0);
     assert(demo_mahjong_start() == ESP_ERR_INVALID_STATE); /* 重复 start 幂等 */
 
-    /* ── 2) 桩注入 OFFER(rssi=-40)触发弹窗 ── */
+    /* ── 2) 桩注入 OFFER(rssi=-13,贴近)连续 5 帧:贴近即给,直接入账(免确认) ── */
     mj_frame_t offer = {
         .type = MJ_FRAME_OFFER, .tid = 0x1111, .amount = 1000, .name = "PEER",
     };
-    mjrt_inject(&offer, -40);
-    assert(s_ui.popup && s_popup_tid == 0x1111 && s_popup_amount == 1000);
-
-    /* ── 3) OK 路径:加分 + save + COMMITTED×3(桩 send 计数) ── */
     sends_before = mjrt_sends;
-    mjrt_key(BSP_BTN_OK);
-    assert(!s_ui.popup && s_score == MJ_SCORE_INITIAL + 1000);
+    for (int i = 0; i < MJ_GATE_STREAK_N; i++) mjrt_inject(&offer, -13);
+    assert(!s_ui.popup && s_popup_tid == 0x1111);   /* 无弹窗,已直入账 */
+    assert(s_score == MJ_SCORE_INITIAL + 1000);
     assert(mj_store_load(&stored_score, stored_name,
                          sizeof(stored_name)) == ESP_OK);
     assert(stored_score == MJ_SCORE_INITIAL + 1000); /* 已持久化 */
@@ -224,11 +226,11 @@ int main(void)
     assert(mjrt_last_sent.tid == 0x1111 && mjrt_last_sent.amount == 1000);
     assert(!s_t_commit);                             /* ×3 发完自毁 */
 
-    /* ── 4) 同 tid 二次 OFFER:去重,无新弹窗 ── */
-    mjrt_inject(&offer, -40);
+    /* ── 4) 同 tid 二次 OFFER(连续 5 帧贴近):去重,不重复入账 ── */
+    for (int i = 0; i < MJ_GATE_STREAK_N; i++) mjrt_inject(&offer, -13);
     assert(!s_ui.popup && s_score == MJ_SCORE_INITIAL + 1000);
 
-    /* ── 5) rssi=-70:过近阈值,不弹窗 ── */
+    /* ── 5) rssi=-70:未达贴近阈值(-15),不入账 ── */
     mj_frame_t offer_far = {
         .type = MJ_FRAME_OFFER, .tid = 0x2222, .amount = 500, .name = "PEER",
     };

@@ -38,7 +38,7 @@ int main(void)
     assert(MJ_PROTO_MAGIC == 0xA5u);
     assert(MJ_PROTO_VERSION == 1u);
     assert(MJ_NAME_MAX == 16);
-    assert((int)MJ_RSSI_THRESHOLD_DBM == -45);
+    assert((int)MJ_RSSI_THRESHOLD_DBM == -15);
 
     /* --- encode -> decode roundtrip: OFFER, empty name --- */
     {
@@ -277,9 +277,9 @@ int main(void)
     }
 
     /* --- RSSI gate: threshold is inclusive --- */
-    assert(mj_rssi_close_enough(-44) == true);
-    assert(mj_rssi_close_enough(-45) == true);
-    assert(mj_rssi_close_enough(-46) == false);
+    assert(mj_rssi_close_enough(-14) == true);
+    assert(mj_rssi_close_enough(-15) == true);
+    assert(mj_rssi_close_enough(-16) == false);
     assert(mj_rssi_close_enough(0) == true);
     assert(mj_rssi_close_enough(-100) == false);
 

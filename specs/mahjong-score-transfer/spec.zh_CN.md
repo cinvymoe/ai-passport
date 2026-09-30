@@ -89,19 +89,19 @@ ESP-NOW/Wi-Fi 初始化 SHALL 复用 `demo_radio_nvs_prepare()` 与 `demo_radio_
 - **WHEN** 用户在发送/接收过程中退出页面后再次进入
 - **THEN** 传输栈可重复启停,无端口/任务泄漏,页面功能正常
 
-### Requirement: R3 接收确认入账
+### Requirement: R3 贴近即直接入账
 
-接收端收到有效 OFFER(RSSI 达标、CRC 通过、tid 未见)SHALL 弹窗显示发送方昵称与金额;按 OK SHALL 立即加分并回发 COMMITTED(tid)帧三次;按 UP SHALL 忽略本次(不回帧,UI 回主屏)。弹窗期间 SHALL 暂停受理新的 OFFER。
+有效 OFFER(CRC 通过、tid 未见)在通过持续性贴近门控(R2 的连续帧判定)后,接收端 SHALL 立即入账:加分、持久化、回发 COMMITTED(tid)帧三次,无确认弹窗。任意页面状态可接收;按 tid 幂等。
 
-#### Scenario: 确认入账
+#### Scenario: 贴近即入账
 
-- **WHEN** 接收方对 OFFER 按 OK
-- **THEN** 接收方分数 +金额,COMMITTED 帧发出,发送方收到后 -金额 并显示成功
+- **WHEN** 两台贴靠使贴近连续帧判定完成
+- **THEN** 接收方分数自动增加,COMMITTED 帧发出,发送方收到后扣分并显示成功
 
-#### Scenario: 拒绝
+#### Scenario: 始终不够近
 
-- **WHEN** 接收方对 OFFER 按 UP(忽略)
-- **THEN** 双方分数不变,发送方超时后提示未确认
+- **WHEN** 发送窗口内贴近连续帧判定从未完成
+- **THEN** 不入账,双方分数不变
 
 ### Requirement: R4 传输幂等与一致性
 

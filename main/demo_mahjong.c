@@ -75,15 +75,16 @@ static const char *MJ_TAG = "demo_mahjong";
 #define MJ_RADIUS       8
 #define MJ_BORDER_W     1
 #define MJ_BTN_H        44
-#define MJ_ROW_H        28
-#define MJ_ROW_STEP     (MJ_ROW_H + MJ_GAP)   /* 行卡 28 + 间距 8 */
+#define MJ_ROW_H        34                    /* ≥ app_font_20 实际行高(≈28)+3 偏移,防溢出重叠 */
+#define MJ_ROW_STEP     (MJ_ROW_H + 6)   /* 行卡 34 + 间距 6:五行 46..240 */
 #define MJ_ROWS_Y       46                    /* COMPUTE 首行 y */
-#define MJ_SEND_BTN_Y   228                   /* COMPUTE 发送按钮 y */
-#define MJ_PAY_Y        280                   /* COMPUTE 应付条 y */
+#define MJ_SEND_BTN_Y   282                   /* COMPUTE 发送按钮 y(282+34=316,贴底 4px 余量) */
+#define MJ_PAY_Y        244                   /* COMPUTE 应付条 y(244..278) */
 #define MJ_FOCUS_MS     150                   /* 焦点样式过渡 */
 #define MJ_UI_LOCK_MS   250
 #define MJ_STOP_TIMEOUT_MS 2000
 #define MJ_QUEUE_DEPTH  8
+#define MJ_GATE_STREAK_N 5                    /* 连续达标帧数(5Hz≈1 秒贴住) */
 #define MJ_PAGE_STACK   4096
 #define MJ_PAGE_PRIO    5
 #define MJ_OPA_COVER    255
@@ -195,6 +196,9 @@ static struct {
 /* 弹窗业务数据(页面任务私有) */
 static uint32_t s_popup_tid;
 static int32_t s_popup_amount;
+/* 持续性门控:同一 tid 连续达标帧计数(用户标定:阈值-15 + 连续 5 帧 ≈ 贴住 1 秒) */
+static uint32_t s_gate_streak_tid;
+static uint8_t s_gate_streak;
 
 /* ───────────────────────── lv_timer 登记簿 ───────────────────────── */
 
@@ -570,7 +574,7 @@ static void build_compute(void)
         s_ui.comp_bar[logical] = bar;
     }
 
-    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, MJ_BTN_H,
+    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, 34,
                               true, true);
     lv_obj_t *send_lbl = label_new(s_ui.comp_send, MJT_TAP_SEND, MJ_COL_TEXT, -1, 0, 0, false);
     lv_obj_center(send_lbl);
@@ -643,7 +647,8 @@ static void comp_enter_send(void)
     if (!bsp_lvgl_lock(MJ_UI_LOCK_MS)) return;
     build_sending();
     s_t_offer = lv_timer_create(cb_offer_tick, 200, NULL);
-    s_t_timeout = lv_timer_create(cb_send_timeout_tick, 10000, NULL);
+    /* 60s 超时:覆盖接收端"贴住1秒弹窗+人工确认"延迟(10s 实测不够,接收方晚确认会单边入账) */
+    s_t_timeout = lv_timer_create(cb_send_timeout_tick, 60000, NULL);
     s_t_breathe = lv_timer_create(cb_breathe_tick, 300, NULL);
     bsp_lvgl_unlock();
 }
@@ -804,44 +809,7 @@ static void handle_send_committed(void)
     }
 }
 
-/* ───────────────────────── 接收弹窗 ───────────────────────── */
-
-static void popup_build(const char *peer_name, int32_t amount)
-{
-    if (!s_scr || s_ui.popup) return;
-
-    /* 全屏遮罩黑 70% */
-    lv_obj_t *mask = lv_obj_create(s_scr);
-    lv_obj_align(mask, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_set_size(mask, MJ_SCREEN_W, MJ_SCREEN_H);
-    lv_obj_set_style_bg_color(mask, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(mask, MJ_OPA_MASK, 0);
-    lv_obj_set_style_border_width(mask, 0, 0);
-    lv_obj_set_style_radius(mask, 0, 0);
-    s_ui.popup = mask;
-
-    lv_obj_t *card = card_new(mask, MJ_MARGIN, 76, 216, 168, false, false);
-
-    label_new(card, MJT_RECV_TITLE, MJ_COL_DIM, LV_ALIGN_TOP_MID, 0, 8, false);
-
-    char line[32];
-    snprintf(line, sizeof(line), "%s %.16s", MJT_FROM, peer_name);
-    label_new(card, line, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 36, false);
-
-    /* app_font_40 无 '+' 码点:加号用 20 号字标签,金额数字用 40 号字标签 */
-    label_new(card, "+", MJ_COL_GREEN, LV_ALIGN_TOP_LEFT, 56, 76, false);
-    char amt[16];
-    snprintf(amt, sizeof(amt), "%ld", (long)amount);
-    lv_obj_t *amt_lbl = label_new(card, amt, MJ_COL_GREEN, LV_ALIGN_TOP_LEFT, 74, 64, true);
-    lv_obj_set_width(amt_lbl, 134);
-
-    lv_obj_t *left = card_new(card, 0, 112, 102, MJ_BTN_H, false, false);
-    lv_obj_t *llbl = label_new(left, MJT_IGNORE, MJ_COL_TEXT, -1, 0, 0, false);
-    lv_obj_center(llbl);
-    lv_obj_t *right = card_new(card, 114, 112, 102, MJ_BTN_H, true, false);
-    lv_obj_t *rlbl = label_new(right, MJT_OK, MJ_COL_TEXT, -1, 0, 0, false);
-    lv_obj_center(rlbl);
-}
+/* ───────────────────────── 接收入账(用户决策:贴近即给,免确认弹窗) ───────────────────────── */
 
 static void popup_close(void)
 {
@@ -1137,19 +1105,6 @@ static void go_home(void)
 
 static void handle_key(bsp_btn_t btn)
 {
-    /* 弹窗期间按键只服务弹窗 */
-    if (s_ui.popup) {
-        if (btn == BSP_BTN_UP) {
-            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                popup_close();
-                bsp_lvgl_unlock();
-            }
-        } else if (btn == BSP_BTN_OK) {
-            popup_accept();
-        }
-        return;
-    }
-
     switch (s_state) {
     case PG_HOME:
         if (btn == BSP_BTN_UP) ui_focus_move(-1, s_focus_cnt);
@@ -1206,17 +1161,28 @@ static void handle_frame(const mj_transfer_event_t *ev)
     /* OFFER:任意页面状态可收。弹窗期间不受理且不消耗去重槽:
      * 发送端 200ms 重发 OFFER,弹窗关闭后重发仍可正常弹出。 */
     if (s_ui.popup) return;
-    /* RSSI 判定必须先于去重:弱信号帧按 R2 静默忽略、不烧 tid 槽,
-     * 否则该 tid 在发送方 10s 重发窗内即使用户靠近也永不弹窗。 */
-    if (!mj_rssi_close_enough(ev->rssi_dbm)) return;
+    /* 持续性门控:同一 tid 须连续 MJ_GATE_STREAK_N 帧达标(≈贴住 1 秒)才受理。
+     * 实测:1cm 持续 -13~-21;20cm 稳态 -26~-28 仅偶发单帧冲 -25,凑不齐连续。 */
+    {
+        bool close = mj_rssi_close_enough(ev->rssi_dbm);
+        ESP_LOGI(MJ_TAG, "OFFER tid=0x%08lX rssi=%d dBm 门控=%s(阈值%d,连续%u/%d)",
+                 (unsigned long)f->tid, (int)ev->rssi_dbm,
+                 close ? "近" : "拒",
+                 (int)MJ_RSSI_THRESHOLD_DBM,
+                 close ? (unsigned)(s_gate_streak + 1) : 0u, MJ_GATE_STREAK_N);
+        if (f->tid != s_gate_streak_tid) {
+            s_gate_streak_tid = f->tid;
+            s_gate_streak = 0;
+        }
+        s_gate_streak = close ? (uint8_t)(s_gate_streak + 1) : 0;
+        if (s_gate_streak < MJ_GATE_STREAK_N) return;
+    }
     if (!mj_dedup_push(f->tid)) return;
 
     s_popup_tid = f->tid;
     s_popup_amount = f->amount;
-    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-        popup_build(f->name, f->amount);
-        bsp_lvgl_unlock();
-    }
+    /* 用户决策:贴近即给(免确认)——持续贴近达标即直接入账并回 COMMITTED×3 */
+    popup_accept();
 }
 
 /* ───────────────────────── lv_timer 回调(LVGL 上下文) ───────────────────────── */

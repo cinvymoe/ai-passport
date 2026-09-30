@@ -89,19 +89,19 @@ ESP-NOW/Wi-Fi initialization SHALL reuse `demo_radio_nvs_prepare()` and `demo_ra
 - **WHEN** the user exits the page mid send/receive and re-enters
 - **THEN** the transport stack restarts cleanly with no port or task leakage and the page works
 
-### Requirement: R3 Receive Confirmation
+### Requirement: R3 Direct Booking on Sustained Proximity
 
-On a valid OFFER (RSSI above threshold, CRC passing, unseen tid) the receiver SHALL show a dialog with the sender's nickname and amount; pressing OK SHALL immediately add the points and send the COMMITTED (tid) frame three times; pressing UP SHALL ignore the offer (no reply, UI returns to home). While the dialog is open the page SHALL suspend accepting new OFFER frames.
+When a valid OFFER (CRC passing, unseen tid) passes the sustained-proximity gate (the consecutive-frame streak from R2), the receiver SHALL book it immediately: add the points, persist, and send the COMMITTED (tid) frame three times, with no confirmation dialog. Any page state may receive; booking is idempotent per tid.
 
-#### Scenario: Confirm and book
+#### Scenario: Book on contact
 
-- **WHEN** the receiver presses OK on an OFFER
-- **THEN** the receiver's score increases by the amount, COMMITTED frames are sent, and the sender on receipt deducts the amount and shows success
+- **WHEN** the devices are held together so the proximity streak completes
+- **THEN** the receiver's score increases automatically, COMMITTED frames are sent, and the sender on receipt deducts the amount and shows success
 
-#### Scenario: Reject
+#### Scenario: Never close enough
 
-- **WHEN** the receiver presses UP (ignore) on an OFFER
-- **THEN** neither score changes and the sender reports unconfirmed after timeout
+- **WHEN** the proximity streak never completes during the sending window
+- **THEN** no booking happens and neither score changes
 
 ### Requirement: R4 Transfer Idempotency and Consistency
 

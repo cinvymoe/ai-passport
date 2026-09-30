@@ -21,7 +21,7 @@
 #define MJ_PROTO_MAGIC          0xA5u
 #define MJ_PROTO_VERSION        1u
 #define MJ_NAME_MAX             16
-#define MJ_RSSI_THRESHOLD_DBM   (-45)
+#define MJ_RSSI_THRESHOLD_DBM   (-15)   /* 双机实测+用户标定:1cm 持续 -13 过;20cm 稳态 -25~-30 拒;配合连续 5 帧过滤 */
 
 typedef enum { MJ_FRAME_OFFER = 1, MJ_FRAME_COMMITTED = 2 } mj_frame_type_t;
 
