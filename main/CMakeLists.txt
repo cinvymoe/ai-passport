@@ -14,6 +14,7 @@ idf_component_register(
          "mahjong_score.c"
          "mahjong_proto.c"
          "mahjong_store.c"
+         "mahjong_transfer.c"
     INCLUDE_DIRS "."
     REQUIRES bsp bt esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash
 )

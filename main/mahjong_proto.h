@@ -48,7 +48,8 @@ uint16_t  mj_crc16_ccitt(const uint8_t *data, size_t len);
 /* true when rssi_dbm >= MJ_RSSI_THRESHOLD_DBM (threshold inclusive). */
 bool      mj_rssi_close_enough(int8_t rssi_dbm);
 
-/* Clear the 8-slot tid de-duplication ring. */
+/* Clear the 8-slot tid de-duplication ring.
+ * single-task context only; caller must serialize. */
 void      mj_dedup_reset(void);
 
 /* Record tid in the 8-slot u32 ring. true = first sighting,
