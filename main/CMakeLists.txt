@@ -8,9 +8,12 @@ idf_component_register(
          "mahjong_proto.c"
          "mahjong_store.c"
          "mahjong_transfer.c"
+         "mahjong_webconf.c"
+         "dns_server.c"
          "demo_mahjong.c"
     INCLUDE_DIRS "."
     REQUIRES bsp esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash
+    PRIV_REQUIRES esp_http_server lwip
 )
 
 target_sources(${COMPONENT_LIB} PRIVATE

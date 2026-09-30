@@ -123,6 +123,10 @@ run_static_checks() {
         tests/test_mahjong_store.c main/mahjong_store.c \
         -o "${test_dir}/test_mahjong_store"
     "${test_dir}/test_mahjong_store"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Itests/demo_stubs -Imain \
+        tests/test_mahjong_webconf.c \
+        -o "${test_dir}/test_mahjong_webconf"
+    "${test_dir}/test_mahjong_webconf"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
         tests/test_bsp_battery.c -o "${test_dir}/test_bsp_battery"
