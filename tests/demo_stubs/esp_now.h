@@ -12,15 +12,16 @@
 
 #define ESP_NOW_ETH_ALEN 6
 
-/* Radio metadata carried with every frame (IDF 5.5 esp_wifi types, trimmed
- * to what the transfer module reads). */
+/* Radio metadata carried with every frame (IDF 5.5.3 real type name
+ * wifi_pkt_rx_ctrl_t; trimmed to the rssi field the transfer module reads). */
 typedef struct {
-    int8_t rssi; /* dBm, measured by the receiver */
-} esp_wifi_action_frame_recv_info_t;
+    signed rssi : 8; /* dBm, measured by the receiver */
+} wifi_pkt_rx_ctrl_t;
 
 typedef struct {
-    const uint8_t *src_addr;                    /* sender MAC */
-    esp_wifi_action_frame_recv_info_t *rx_ctrl; /* radio metadata (rssi) */
+    uint8_t *src_addr;                  /* sender MAC */
+    uint8_t *des_addr;                  /* destination MAC (trimmed: unused) */
+    wifi_pkt_rx_ctrl_t *rx_ctrl;        /* radio metadata (rssi) */
 } esp_now_recv_info_t;
 
 typedef enum {
@@ -28,11 +29,19 @@ typedef enum {
     ESP_NOW_SEND_FAIL,
 } esp_now_send_status_t;
 
-/* IDF 5.5 callback shapes: recv passes the rx info plus data/len; send keeps
- * the classic (mac, status) form. */
+/* IDF 5.5.3 callback shapes: recv passes the rx info plus data/len; send
+ * uses the new (since 5.5.0) tx_info form — the classic (mac, status)
+ * form no longer compiles against 5.5.3 headers. */
 typedef void (*esp_now_recv_cb_t)(const esp_now_recv_info_t *info,
                                   const uint8_t *data, int len);
-typedef void (*esp_now_send_cb_t)(const uint8_t *mac_addr,
+/* IDF 5.5.3 形式:esp_now_send_info_t 是 wifi_tx_info_t 的别名,
+ * 此处裁剪为模块可见字段(真实结构另含 src_addr/data/rate 等)。 */
+typedef struct {
+    uint8_t *des_addr;             /* 接收端 MAC */
+    int tx_status;                 /* wifi_tx_status_t 裁剪形式 */
+} esp_now_send_info_t;
+
+typedef void (*esp_now_send_cb_t)(const esp_now_send_info_t *tx_info,
                                   esp_now_send_status_t status);
 
 /* Wi-Fi bits the module needs that demo_test_stubs.h does not declare. */

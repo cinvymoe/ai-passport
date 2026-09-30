@@ -84,7 +84,10 @@ static void mj_dispatch_pending(void)
     }
 }
 
-/* esp_now 接收回调:运行在 Wi-Fi 任务上下文,只做短平快操作。 */
+/* esp_now 接收回调:运行在 Wi-Fi 任务上下文,只做短平快操作。
+ * 停机竞态安全性依赖以下平台不变式(修改任一项须重审 stop 路径):
+ * 单核 ESP32-C3;Wi-Fi 任务优先级高于 stop 调用者与 worker;
+ * 本回调从不阻塞/让出,故相对 stop 侧为原子。 */
 static void on_espnow_recv(const esp_now_recv_info_t *info,
                            const uint8_t *data, int len)
 {
@@ -98,10 +101,11 @@ static void on_espnow_recv(const esp_now_recv_info_t *info,
     xTaskNotify(s_worker, WORKER_NOTIFY_EVENT, eSetValueWithOverwrite);
 }
 
-static void on_espnow_send(const uint8_t *mac_addr, esp_now_send_status_t status)
+static void on_espnow_send(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
 {
-    /* 发送状态不参与协议可靠性(页面层用超时 + 重发兜底),仅留观测点。 */
-    (void)mac_addr;
+    /* 发送状态不参与协议可靠性(页面层用超时 + 重发兜底),仅留观测点。
+     * IDF 5.5.3 形式:tx_info->des_addr 可用于区分目标(本模块只用广播,不读)。 */
+    (void)tx_info;
     (void)status;
 }
 
