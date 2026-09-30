@@ -99,11 +99,13 @@ static unsigned mjrt_inval_of(const lv_obj_t *o)
 
 /* ───────────── esp_wifi 桩实现(存活断言,仿 wifi runtime 测试) ───────────── */
 static bool mjrt_wifi_live, mjrt_wifi_running;
+static unsigned mjwc_order, mjwc_wifi_init_order; /* T6:进入/退出设置的全局顺序检查 */
 
 esp_err_t esp_wifi_init(const wifi_init_config_t *cfg) {
     (void)cfg;
     assert(!mjrt_wifi_live);
     mjrt_wifi_live = true;
+    mjwc_wifi_init_order = ++mjwc_order; /* STA 重启时间线(退出设置顺序断言用) */
     return ESP_OK;
 }
 esp_err_t esp_wifi_deinit(void) {
@@ -196,6 +198,62 @@ esp_err_t esp_now_send(const uint8_t *peer_addr, const uint8_t *data, size_t len
     return ESP_OK;
 }
 
+/* ───────────── mj_webconf 桩(T6:进入/退出序列与回调注册捕获) ─────────────
+ * webconf 模块不并入本 TU;这里以桩固化页面↔模块契约:
+ *   - start 前传输层必须已拆除(断言真实 transfer 状态 s_active == false);
+ *   - start 被调时"正在开启"UI 必须已先画好(T6 修正案 1);
+ *   - stop 必须先于传输层 STA 重启(顺序序号)。
+ * QR 组件同文件提供桩:捕获 payload 与创建次数。 */
+static bool mjwc_started, mjwc_saw_opening;
+static int mjwc_starts, mjwc_qr_creates;
+static char mjwc_started_ssid[16];
+static esp_err_t mjwc_start_result = ESP_OK;
+static bool (*mjwc_save_fn)(const char *);
+static void (*mjwc_saved_cb)(const char *);
+static char mjwc_qr_data[96];
+static unsigned mjwc_stop_order;
+
+esp_err_t mj_webconf_start(const char *ssid)
+{
+    assert(!mjwc_started && ssid && ssid[0]);
+    /* 顺序契约 1:进入设置先 mj_transfer_stop(真实 transfer 状态为证) */
+    assert(!s_active);
+    /* 顺序契约 2(T6 修正案 1):opening 界面先于 start 完成出现 */
+    mjwc_saw_opening = (s_set_phase == SET_OPENING) && s_ui.set_state != NULL;
+    snprintf(mjwc_started_ssid, sizeof(mjwc_started_ssid), "%s", ssid);
+    mjwc_starts++; /* 计失败重试 */
+    if (mjwc_start_result != ESP_OK) return mjwc_start_result;
+    mjwc_started = true;
+    return ESP_OK;
+}
+
+void mj_webconf_stop(void)
+{
+    assert(mjwc_started);
+    mjwc_started = false;
+    mjwc_stop_order = ++mjwc_order;
+}
+
+void mj_webconf_qr_payload(char *buf, size_t len)
+{
+    snprintf(buf, len, "WIFI:T:WPA;S:%s;P:TESTPW12345;;", mjwc_started_ssid);
+}
+
+void mj_webconf_set_save_hook(bool (*fn)(const char *)) { mjwc_save_fn = fn; }
+void mj_webconf_set_on_nickname_saved(void (*cb)(const char *)) { mjwc_saved_cb = cb; }
+
+/* ───────────── lv_qrcode 桩(宿主桩 lvgl.h 无此组件) ───────────── */
+lv_obj_t *lv_qrcode_create(lv_obj_t *parent) { mjwc_qr_creates++; return lv_obj_create(parent); }
+void lv_qrcode_set_size(lv_obj_t *obj, int32_t size) { (void)obj; assert(size > 0 && size <= 200); }
+void lv_qrcode_set_dark_color(lv_obj_t *obj, uint32_t color) { (void)obj; (void)color; }
+void lv_qrcode_set_light_color(lv_obj_t *obj, uint32_t color) { (void)obj; (void)color; }
+void lv_qrcode_set_data(lv_obj_t *obj, const char *data)
+{
+    (void)obj;
+    snprintf(mjwc_qr_data, sizeof(mjwc_qr_data), "%s", data);
+}
+void lv_qrcode_set_quiet_zone(lv_obj_t *obj, bool enable) { (void)obj; assert(enable); }
+
 /* ───────────── 测试驱动小工具 ───────────── */
 static wifi_pkt_rx_ctrl_t mjrt_rx;
 static esp_now_recv_info_t mjrt_info = { .src_addr = NULL, .des_addr = NULL,
@@ -267,6 +325,8 @@ static void mjrt_assert_clean(void)
     assert(!s_active && !s_worker && !s_stopped);
     assert(!s_wifi_inited && !s_wifi_started && !s_espnow_inited);
     assert(!s_recv_registered && !s_send_registered);
+    /* T6:webconf 会话与 QR 画布不越生命周期 */
+    assert(!mjwc_started && !s_webconf_active);
     /* UI 遗留:定时器停尽、无屏无弹窗 */
     assert(!s_t_offer && !s_t_timeout && !s_t_return && !s_t_commit);
     assert(!s_t_flash && !s_t_blink && !s_t_breathe && !s_t_battery);
@@ -458,40 +518,6 @@ int main(void)
     assert(s_offer_frame.amount == 8000);            /* 档位查表:子荣和满贯 */
     mjrt_shutdown();
 
-    /* ── 10) R5/R6 页面级证据:ADJUST -1000 持久化;SETTINGS 重置确认回 30000 ── */
-    nvs_stub_reset();
-    mjrt_boot();
-    assert(s_score == MJ_SCORE_INITIAL);
-    mjrt_key(BSP_BTN_DOWN);                          /* HOME 焦点 → 调整 */
-    assert(s_focus_idx == 1);
-    mjrt_key(BSP_BTN_OK);                            /* → ADJUST,默认焦点 +1000 */
-    assert(s_state == PG_ADJUST && s_focus_idx == 1);
-    mjrt_key(BSP_BTN_DOWN);                          /* 焦点 → -1000 */
-    assert(s_focus_idx == 2);
-    mjrt_key(BSP_BTN_OK);                            /* 执行 -1000(允许负分前先验证正值路径) */
-    assert(s_score == MJ_SCORE_INITIAL - 1000);
-    assert(mj_store_load(&stored_score, stored_name,
-                         sizeof(stored_name)) == ESP_OK);
-    assert(stored_score == MJ_SCORE_INITIAL - 1000); /* R5:调整即持久化 */
-    mjrt_key(BSP_BTN_UP); mjrt_key(BSP_BTN_UP);      /* 焦点 → 返回键 */
-    assert(s_focus_idx == 0);
-    mjrt_key(BSP_BTN_OK);                            /* → HOME */
-    assert(s_state == PG_HOME && s_focus_idx == 0);
-    mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN);  /* 焦点 → 设置 */
-    assert(s_focus_idx == 2);
-    mjrt_key(BSP_BTN_OK);                            /* → SETTINGS */
-    assert(s_state == PG_SETTINGS && s_focus_idx == 1);
-    mjrt_key(BSP_BTN_DOWN);                          /* 焦点 → 重置行 */
-    assert(s_focus_idx == 2);
-    mjrt_key(BSP_BTN_OK);                            /* 进入二次确认(红闪) */
-    assert(s_reset_confirm && s_t_blink);
-    mjrt_key(BSP_BTN_OK);                            /* 再 OK = 执行重置 */
-    assert(!s_reset_confirm && !s_t_blink);
-    assert(s_score == MJ_SCORE_INITIAL);
-    assert(mj_store_load(&stored_score, stored_name,
-                         sizeof(stored_name)) == ESP_OK);
-    assert(stored_score == MJ_SCORE_INITIAL);        /* R6:重置确认持久化 */
-    mjrt_shutdown();
 
     /* ── 11) R-ADJ2:ADJUST 确认即本地生效 + 非阻塞广播(新 tid/delta/新分/昵称) ── */
     nvs_stub_reset();
@@ -582,6 +608,97 @@ int main(void)
         for (int i = 0; i < MJ_GATE_STREAK_N; i++) mjrt_inject(&offer_late, -13);
         assert(s_score == MJ_SCORE_INITIAL + 500);
         assert(s_t_commit);
+    }
+
+    /* ── 13) T6:SETTINGS 网页配网(挂靠本启动:宿主信号量池按创建计费,
+     *        全文件只允许本节多出传输重启;进入序列/QR 页/重置保留/
+     *        退出序列/昵称刷新/失败重试) ── */
+    {
+        /* 进入序列一:传输层存活时进入设置 → 页面先试 mj_transfer_stop。
+         * 宿主桩 take 即败(stop 超时分支)→ 错误页 + 状态保持可重试:
+         * 恰好验证"stop 先于配网"与超时不静默吞掉的设备语义。 */
+        mjrt_key(BSP_BTN_UP);                           /* 回 HOME 顶部(弹窗测试后焦点任意) */
+        while (s_focus_idx != 2) mjrt_key(BSP_BTN_DOWN);
+        assert(s_focus_idx == 2);
+        mjrt_key(BSP_BTN_OK);                           /* → SETTINGS(stop 超时) */
+        assert(s_state == PG_SETTINGS && s_set_phase == SET_ERROR);
+        assert(!mjwc_started);                          /* 未起配网 */
+        /* stop 超时:s_active 已摘(帧丢弃),worker 句柄保留可重试(transfer 契约) */
+        assert(s_transfer_started && s_worker && mjrt_wifi_live);
+
+        /* 宿主协议:传输层停止由测试线程完成(与 mjrt_stop_drain 同法)。 */
+        assert(mj_transfer_stop() == ESP_ERR_TIMEOUT);
+        test_run_worker(s_worker);
+        assert(mj_transfer_stop() == ESP_OK);
+        s_transfer_started = false;
+
+        /* 重试 → QR 就绪页:opening 先画(桩内断言)、start 前传输层已拆
+         * (桩内断言)、SSID=昵称 */
+        mjrt_key(BSP_BTN_OK);                           /* 焦点在重试 */
+        assert(s_state == PG_SETTINGS && s_set_phase == SET_READY);
+        assert(mjwc_saw_opening);                       /* 修正案 1:正在开启先于 start */
+        assert(strcmp(mjwc_started_ssid, s_name) == 0);
+        assert(!s_active && !mjrt_wifi_live);
+        assert(mjwc_save_fn && mjwc_saved_cb);          /* 接缝已注册(修正案 2) */
+        assert(mjwc_qr_creates >= 1);
+        assert(strncmp(mjwc_qr_data, "WIFI:T:WPA;S:", 12) == 0);
+        assert(strstr(mjwc_qr_data, mjwc_started_ssid) != NULL);
+        assert(s_focus_idx == 0);                       /* 默认焦点=返回(防误触重置) */
+
+        /* 重置分数入口(R5)与二次确认保留:焦点 1=重置 */
+        mjrt_key(BSP_BTN_DOWN);
+        assert(s_focus_idx == 1);
+        mjrt_key(BSP_BTN_OK);                           /* 进入二次确认(红闪) */
+        assert(s_reset_confirm && s_t_blink);
+        mjrt_key(BSP_BTN_OK);                           /* 再 OK = 执行重置 */
+        assert(!s_reset_confirm && !s_t_blink);
+        assert(s_score == MJ_SCORE_INITIAL);
+        assert(mj_store_load(&stored_score, stored_name,
+                             sizeof(stored_name)) == ESP_OK);
+        assert(stored_score == MJ_SCORE_INITIAL);       /* R6:重置确认持久化 */
+
+        /* 网页保存昵称(R3):save 钩子保分数只写昵称;saved 回调经
+         * MJ_EV_REFRESH 持锁刷新屏上昵称标签。 */
+        assert(mjwc_save_fn("LUCKY7"));
+        assert(mj_store_load(&stored_score, stored_name,
+                             sizeof(stored_name)) == ESP_OK);
+        assert(stored_score == MJ_SCORE_INITIAL &&
+               strcmp(stored_name, "LUCKY7") == 0);
+        mjwc_saved_cb("LUCKY7");                        /* httpd 任务上下文模拟 */
+        test_run_worker(s_page_task);                   /* 页面任务消化 REFRESH */
+        assert(strcmp(s_name, "LUCKY7") == 0);
+        assert(strcmp(test_status, "LUCKY7") == 0);     /* SETTINGS 昵称标签已刷 */
+
+        /* 退出序列:webconf_stop 先于 STA 重启;传输层恢复;回 HOME */
+        assert(mjwc_started);
+        mjrt_key(BSP_BTN_UP);                           /* 焦点 → 返回 */
+        assert(s_focus_idx == 0);
+        mjrt_key(BSP_BTN_OK);                           /* 退出设置 */
+        assert(s_state == PG_HOME);
+        assert(!mjwc_started && !s_webconf_active);
+        assert(s_active && mjrt_wifi_live);             /* 传输层已恢复 */
+        assert(mjwc_stop_order != 0 &&
+               mjwc_stop_order < mjwc_wifi_init_order); /* 顺序契约 */
+
+        /* 失败重试:webconf_start 失败 → 错误页(默认焦点=重试)→ 重试成功。
+         * 同一次启动续做:先按宿主协议停传输层,聚焦 start 失败分支。 */
+        assert(mj_transfer_stop() == ESP_ERR_TIMEOUT);
+        test_run_worker(s_worker);
+        assert(mj_transfer_stop() == ESP_OK);
+        s_transfer_started = false;
+
+        mjwc_start_result = ESP_FAIL;
+        mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN);
+        assert(s_focus_idx == 2);
+        mjrt_key(BSP_BTN_OK);                           /* → SETTINGS(start 失败) */
+        assert(s_state == PG_SETTINGS && s_set_phase == SET_ERROR);
+        assert(!s_active);
+        assert(s_focus_idx == 1);                       /* 默认焦点=重试 */
+        mjwc_start_result = ESP_OK;
+        mjrt_key(BSP_BTN_OK);                           /* 重试 */
+        assert(s_set_phase == SET_READY && s_focus_idx == 0);
+        mjrt_key(BSP_BTN_OK);                           /* 返回 → HOME */
+        assert(s_state == PG_HOME && s_active && mjrt_wifi_live);
     }
     mjrt_shutdown();
 

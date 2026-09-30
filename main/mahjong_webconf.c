@@ -368,8 +368,11 @@ esp_err_t mj_webconf_start(const char *ssid)
                                  ESP_NETIF_CAPTIVEPORTAL_URI,
                                  (char *)k_captive_uri, strlen(k_captive_uri));
     if (err != ESP_OK) goto fail;
+    /* DHCP 服务器起不来 = 手机拿不到 IP,门户形同死页 → 走失败回滚 */
     if (esp_netif_dhcps_start(s_ap_netif) != ESP_OK) {
-        ESP_LOGW(TAG, "dhcps_start failed; continue");
+        ESP_LOGE(TAG, "dhcps_start failed");
+        err = ESP_FAIL;
+        goto fail;
     }
 
     /* 探测风暴期间压掉 httpd 解析噪声(官方示例同款) */
@@ -397,7 +400,7 @@ esp_err_t mj_webconf_start(const char *ssid)
         goto fail;
     }
 
-    ESP_LOGI(TAG, "captive portal ready at http://%s/ (SSID hidden)", MJ_AP_IP);
+    ESP_LOGI(TAG, "captive portal ready at http://%s/ (SSID omitted from log)", MJ_AP_IP);
     return ESP_OK;
 
 fail:

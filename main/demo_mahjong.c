@@ -7,11 +7,13 @@
 //   - 按键回调(demo_mahjong_key,main 输入任务上下文)仅入队;
 //   - mj_transfer 回调(T4 worker 任务上下文)仅把帧+rssi 入队,严禁碰 LVGL/阻塞;
 //   - 本页面专属任务 mj_page_task 消费事件队列,串行驱动状态机;
+//   - SETTINGS 配网序列(传输停止/配网启停,阻塞级)整段在页面任务执行,
+//     按键/LVGL 任务不受阻塞;网页保存回调(httpd 任务)只写信箱+投递事件;
 //   - UI 更新一律持 bsp_lvgl_lock 短临界区;NVS 保存等慢操作在锁外完成;
 //   - lv_timer 只做两件事:非阻塞广播(mj_transfer_send)与投递超时/返回事件;
 //     纯视觉刷新(呼吸条/闪烁)直接在 LVGL 上下文完成,不触碰页面状态;
 //   - stop 先让页面任务应答退出,再持锁停尽全部 lv_timer/关弹窗,
-//     最后 mj_transfer_stop;删屏前保证无任何定时器/任务可达 UI。
+//     最后拆配网(如残留)与 mj_transfer_stop;删屏前保证无任何定时器/任务可达 UI。
 //
 // 字体契约:全部文案用 app_font_20;大数字/负号/亲/子/分 用 app_font_40。
 // app_font_40 不含 '+'(0x2B 不在其码点清单),弹窗金额的 '+' 由 20 号字标签承担。
@@ -23,6 +25,7 @@
 #include "mahjong_proto.h"
 #include "mahjong_store.h"
 #include "mahjong_transfer.h"
+#include "mahjong_webconf.h"
 #include "mahjong_text.h"
 
 #include "esp_log.h"
@@ -52,6 +55,17 @@ uint32_t esp_random(void);
 #endif
 LV_FONT_DECLARE(app_font_20);
 LV_FONT_DECLARE(app_font_40);
+
+// 宿主桩 lvgl.h 没有 lv_qrcode(设备侧 CONFIG_LV_USE_QRCODE=y 时 lvgl.h 已有
+// 同型声明;此处仅为宿主编译补原型,配色按桩惯例用 uint32_t 承载)。
+#ifndef LV_USE_QRCODE
+lv_obj_t *lv_qrcode_create(lv_obj_t *parent);
+void lv_qrcode_set_size(lv_obj_t *obj, int32_t size);
+void lv_qrcode_set_dark_color(lv_obj_t *obj, uint32_t color);
+void lv_qrcode_set_light_color(lv_obj_t *obj, uint32_t color);
+void lv_qrcode_set_data(lv_obj_t *obj, const char *data);
+void lv_qrcode_set_quiet_zone(lv_obj_t *obj, bool enable);
+#endif
 
 /* 独立于 mahjong_transfer.c 的 TAG:runtime 测试会把两个源并作一个 TU 编译 */
 static const char *MJ_TAG = "demo_mahjong";
@@ -99,7 +113,15 @@ static const char *MJ_TAG = "demo_mahjong";
 #define MJ_OPA_COVER    255
 #define MJ_OPA_MASK     179                   /* 弹窗遮罩黑 70% */
 #define MJ_OPA_BREATHE  80                    /* 呼吸条低相位 */
-#define MJ_NAME_CELLS   MJ_NAME_STORE_MAX     /* 昵称 8 字符格 */
+
+/* SETTINGS 网页配网页(T6):QR 152×152 留白居中;240 宽 - 152 = 88 边距 */
+#define MJ_QR_SIZE      152
+#define MJ_QR_BUF       96                    /* WIFI:T:WPA;S:≤8;P:10;; 最坏 ~40 字符 */
+#define MJ_SET_QR_Y     52                    /* QR 顶(52..204) */
+#define MJ_SET_URL_Y    208                   /* 192.168.4.1 兜底文本 y */
+#define MJ_SET_RESET_Y  236                   /* 重置行 y(236..276) */
+#define MJ_SET_BACK_Y   282                   /* 返回按钮 y(282..314) */
+#define MJ_SET_BTN_H    32
 
 /* ───────────────────────── 页面事件桥 ───────────────────────── */
 
@@ -123,14 +145,14 @@ typedef struct {
 
 typedef enum { PG_HOME = 0, PG_COMPUTE, PG_SENDING, PG_ADJUST, PG_SETTINGS } pg_state_t;
 typedef enum { SEND_WAIT = 0, SEND_SUCCESS, SEND_TIMEOUT } send_phase_t;
+/* SETTINGS 子相位(T6):正在开启 → 二维码页 / 失败重试页 */
+typedef enum { SET_OPENING = 0, SET_READY, SET_ERROR } settings_phase_t;
 
 /* COMPUTE 逻辑行 */
 enum { MJR_HAN = 0, MJR_FU, MJR_WIN, MJR_OPP, MJR_ME, MJR_COUNT };
 
 static const uint16_t MJ_FU_CHOICES[] = { 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110 };
 #define MJ_FU_CHOICE_N (sizeof(MJ_FU_CHOICES) / sizeof(MJ_FU_CHOICES[0]))
-static const char MJ_NICK_CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-#define MJ_NICK_CHAR_N (sizeof(MJ_NICK_CHARS) - 1)
 
 static QueueHandle_t s_queue;
 static TaskHandle_t s_page_task;
@@ -161,12 +183,12 @@ static bool s_commit_seen;            /* 本 tid 首个 COMMITTED 已受理 */
 static mj_frame_t s_commit_frame;     /* 弹窗确认后的 COMMITTED×3 */
 static int s_commit_left;
 
-/* SETTINGS */
-static char s_name_edit[MJ_NAME_STORE_MAX + 1];
-static uint8_t s_edit_idx;
-static bool s_editing;
+/* SETTINGS(T6 网页配网;8 格昵称编辑器已移除,昵称只经网页修改) */
+static settings_phase_t s_set_phase;
+static bool s_webconf_active;         /* mj_webconf_start 成功守卫 */
 static bool s_reset_confirm;
 static bool s_blink_red;
+static char s_name_incoming[MJ_NAME_STORE_MAX + 1]; /* saved_cb→页面任务 昵称信箱 */
 
 /* 焦点(LVGL 状态 + 过渡驱动;comp_refresh 每次重建) */
 #define MJ_FOCUS_MAX 9
@@ -197,7 +219,10 @@ static struct {
     /* ADJUST */
     lv_obj_t *adj_score;
     /* SETTINGS */
-    lv_obj_t *set_cell[MJ_NAME_CELLS];
+    lv_obj_t *set_name;               /* 当前昵称(网页保存后即时刷新) */
+    lv_obj_t *set_state;              /* 正在开启 / 开启失败 状态行 */
+    lv_obj_t *set_qr;                 /* lv_qrcode(WIFI:T:WPA 载荷) */
+    lv_obj_t *set_url;                /* 192.168.4.1 兜底 */
     lv_obj_t *set_reset_val;
     /* 接收弹窗遮罩根 */
     lv_obj_t *popup;
@@ -246,6 +271,8 @@ static void timers_delete_all(void)
 
 /* 前置声明(定义在后、先被引用的静态函数) */
 static void build_sending(void);
+static void go_home(void);
+static void mj_transfer_cb(const mj_transfer_event_t *ev, void *user);
 static void cb_offer_tick(lv_timer_t *timer);
 static void cb_send_timeout_tick(lv_timer_t *timer);
 static void cb_return_tick(lv_timer_t *timer);
@@ -1017,28 +1044,27 @@ static void adjust_key(bsp_btn_t btn)
     }
 }
 
-/* ───────────────────────── SETTINGS ───────────────────────── */
+/* ───────────────────────── SETTINGS(网页配网,T6) ───────────────────────── */
 
-static void settings_refresh_name(void)
+/* R3 持久化接缝(httpd 任务上下文):读改写保持分数不变——设置页内重置分数后
+ * 手机再保存昵称,不会把分数盖回旧值。 */
+static bool settings_webconf_save(const char *name)
 {
-    size_t len = strlen(s_name);
-    for (size_t i = 0; i < MJ_NAME_CELLS; i++) {
-        lv_obj_t *cell = s_ui.set_cell[i];
-        if (!cell) continue;
-        if (!s_editing && i >= len) {
-            lv_label_set_text(cell, "");
-            lv_obj_set_style_border_width(cell, 0, 0);
-            continue;
-        }
-        char c = s_editing ? s_name_edit[i] : s_name[i];
-        char txt[2] = { c, '\0' };
-        lv_label_set_text(cell, txt);
-        bool cur = s_editing && ((int)i == (int)s_edit_idx);
-        lv_obj_set_style_text_color(cell, lv_color_hex(cur ? MJ_COL_GOLD : MJ_COL_TEXT), 0);
-        /* 下划线/光标以边框模拟 */
-        lv_obj_set_style_border_width(cell, cur ? MJ_BORDER_W : 0, 0);
-        lv_obj_set_style_border_color(cell, lv_color_hex(MJ_COL_GOLD), 0);
-    }
+    int32_t score = MJ_SCORE_INITIAL;
+    char tmp[MJ_NAME_STORE_MAX + 1];
+    if (mj_store_load(&score, tmp, sizeof(tmp)) != ESP_OK) return false;
+    return mj_store_save(score, name) == ESP_OK;
+}
+
+/* 屏上刷新接缝(httpd 任务上下文,契约:LVGL 锁外):只拷信箱+投递事件,
+ * LVGL 一律不碰;页面任务在 MJ_EV_REFRESH 持锁消费。 */
+static void settings_webconf_saved(const char *name)
+{
+    snprintf(s_name_incoming, sizeof(s_name_incoming), "%s", name);
+    mj_page_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.type = MJ_EV_REFRESH;
+    post_event(&e);
 }
 
 static void settings_refresh_reset(void)
@@ -1051,117 +1077,196 @@ static void settings_refresh_reset(void)
     }
 }
 
-static void build_settings(void)
+/* 公共页头:标题 + 当前昵称行(网页保存后由 MJ_EV_REFRESH 即时刷新) */
+static void settings_build_header(void)
+{
+    label_new(s_scr, MJT_SCAN_TITLE, MJ_COL_DIM, LV_ALIGN_TOP_MID, 0, 8, false);
+    s_ui.set_name = label_new(s_scr, s_name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 30, false);
+}
+
+/* 相位一:正在开启(T6 修正案 1:先画本页,再调阻塞的 mj_webconf_start) */
+static void build_settings_opening(void)
 {
     timers_delete_all();
     show_screen(screen_new());
-
-    label_new(s_scr, MJT_SETTINGS, MJ_COL_DIM, LV_ALIGN_TOP_MID, 0, 14, false);
-
-    lv_obj_t *back = card_new(s_scr, MJ_MARGIN, 10, 64, 28, false, true);
-    lv_obj_t *blbl = label_new(back, MJT_IGNORE, MJ_COL_TEXT, -1, 0, 0, false);
-    lv_obj_center(blbl);
-
-    lv_obj_t *name_card = card_new(s_scr, MJ_MARGIN, 46, 216, 52, false, true);
-    label_new(name_card, MJT_NICKNAME, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 10, 14, false);
-    for (int i = 0; i < MJ_NAME_CELLS; i++) {
-        lv_obj_t *cell = lv_label_create(name_card);
-        lv_obj_set_style_text_font(cell, &app_font_20, 0);
-        lv_obj_align(cell, LV_ALIGN_TOP_LEFT, 78 + i * 16, 14);
-        s_ui.set_cell[i] = cell;
-    }
-
-    lv_obj_t *reset_card = card_new(s_scr, MJ_MARGIN, 106, 216, 52, false, true);
-    label_new(reset_card, MJT_RESET, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 8, 14, false);
-    lv_obj_t *val = label_new(reset_card, MJT_RESET_TO, MJ_COL_TEXT,
-                              LV_ALIGN_TOP_LEFT, 92, 14, false);
-    lv_obj_set_width(val, 118);
-    lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
-    s_ui.set_reset_val = val;
-
-    lv_obj_t *focus[MJ_FOCUS_MAX];
-    focus[0] = back;
-    focus[1] = name_card;
-    focus[2] = reset_card;
-    focus_setup(focus, 3, 1);
-
-    s_editing = false;
+    settings_build_header();
+    s_ui.set_state = label_new(s_scr, MJT_OPENING, MJ_COL_TEXT,
+                               LV_ALIGN_TOP_MID, 0, 140, false);
+    s_focus_cnt = 0;
+    s_set_phase = SET_OPENING;
     s_reset_confirm = false;
-    settings_refresh_name();
     settings_refresh_reset();
     s_state = PG_SETTINGS;
 }
 
-static void settings_enter_edit(void)
+/* 相位二:QR 就绪页(扫码入网 192.168.4.1;重置分数入口保留二次确认) */
+static void build_settings_ready(void)
 {
-    memset(s_name_edit, 0, sizeof(s_name_edit));
-    size_t len = strlen(s_name);
-    for (size_t i = 0; i < MJ_NAME_STORE_MAX; i++) {
-        s_name_edit[i] = (i < len) ? s_name[i] : 'A';
+    timers_delete_all();
+    show_screen(screen_new());
+    settings_build_header();
+
+    char payload[MJ_QR_BUF];
+    mj_webconf_qr_payload(payload, sizeof(payload));
+    lv_obj_t *qr = lv_qrcode_create(s_scr);
+    lv_qrcode_set_size(qr, MJ_QR_SIZE);
+    lv_qrcode_set_dark_color(qr, lv_color_hex(0x000000)); /* 扫码对比度优先 */
+    lv_qrcode_set_light_color(qr, lv_color_hex(0xFFFFFF));
+    lv_qrcode_set_quiet_zone(qr, true);
+    lv_qrcode_set_data(qr, payload);
+    lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, MJ_SET_QR_Y);
+    s_ui.set_qr = qr;
+
+    s_ui.set_url = label_new(s_scr, MJT_AP_URL, MJ_COL_GOLD,
+                             LV_ALIGN_TOP_MID, 0, MJ_SET_URL_Y, false);
+
+    lv_obj_t *reset_card = card_new(s_scr, MJ_MARGIN, MJ_SET_RESET_Y, 216, 40, false, true);
+    label_new(reset_card, MJT_RESET, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 8, 8, false);
+    lv_obj_t *val = label_new(reset_card, MJT_RESET_TO, MJ_COL_TEXT,
+                              LV_ALIGN_TOP_LEFT, 92, 8, false);
+    lv_obj_set_width(val, 118);
+    lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+    s_ui.set_reset_val = val;
+
+    lv_obj_t *back = card_new(s_scr, MJ_MARGIN, MJ_SET_BACK_Y, 216, MJ_SET_BTN_H,
+                              false, true);
+    lv_obj_t *blbl = label_new(back, MJT_BACK, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(blbl);
+
+    lv_obj_t *focus[MJ_FOCUS_MAX];
+    focus[0] = back;   /* 默认焦点=返回:防误触重置 */
+    focus[1] = reset_card;
+    focus_setup(focus, 2, 0);
+
+    s_reset_confirm = false;
+    settings_refresh_reset();
+    s_set_phase = SET_READY;
+    s_state = PG_SETTINGS;
+}
+
+/* 相位三:开启失败(重试 / 返回) */
+static void build_settings_error(void)
+{
+    timers_delete_all();
+    show_screen(screen_new());
+    settings_build_header();
+    s_ui.set_state = label_new(s_scr, MJT_OPEN_FAIL, MJ_COL_RED,
+                               LV_ALIGN_TOP_MID, 0, 120, false);
+
+    lv_obj_t *retry = card_new(s_scr, MJ_MARGIN, 170, 216, 40, false, true);
+    lv_obj_t *rlbl = label_new(retry, MJT_RETRY, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(rlbl);
+
+    lv_obj_t *back = card_new(s_scr, MJ_MARGIN, 220, 216, 40, false, true);
+    lv_obj_t *blbl = label_new(back, MJT_BACK, MJ_COL_TEXT, -1, 0, 0, false);
+    lv_obj_center(blbl);
+
+    lv_obj_t *focus[MJ_FOCUS_MAX];
+    focus[0] = back;
+    focus[1] = retry;  /* 默认焦点=重试(主路径) */
+    focus_setup(focus, 2, 1);
+
+    s_reset_confirm = false;
+    s_set_phase = SET_ERROR;
+    s_state = PG_SETTINGS;
+}
+
+/* 进入设置(页面任务上下文,允许阻塞):传输停止 → 正在开启 → 配网启动
+ * → 换 QR 页/失败页。按键回调只入队,本序列不占按键/LVGL 任务时间片。 */
+static void settings_begin(void)
+{
+    /* R1:先停 ESP-NOW 传输层(webconf 契约)。stop 超时可重试:不清
+     * s_transfer_started,错误页的重试会重走停止(transfer 以 s_worker
+     * 幂等,重试安全)。传输层存活时起 SoftAP 是 D5 明确要避免的状态。 */
+    if (s_transfer_started) {
+        if (mj_transfer_stop() != ESP_OK) {
+            ESP_LOGE(MJ_TAG, "传输层停止超时;可重试");
+            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+                build_settings_error();
+                bsp_lvgl_unlock();
+            }
+            return;
+        }
+        s_transfer_started = false;
     }
-    s_editing = true;
-    s_edit_idx = 0;
     if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-        settings_refresh_name();
+        build_settings_opening();
         bsp_lvgl_unlock();
     }
+
+    esp_err_t err = mj_webconf_start(s_name);
+    if (err == ESP_OK) {
+        s_webconf_active = true;
+        if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+            build_settings_ready();
+            bsp_lvgl_unlock();
+        }
+    } else {
+        ESP_LOGE(MJ_TAG, "配网开启失败: %s", esp_err_to_name(err));
+        if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+            build_settings_error();
+            bsp_lvgl_unlock();
+        }
+    }
+}
+
+/* 退出设置(页面任务上下文):拆配网 → 恢复传输层 → 回 HOME。
+ * QR 画布随屏销毁(build_home→show_screen),闪烁定时器随 timers_delete_all 回收。 */
+static void settings_exit(void)
+{
+    if (s_webconf_active) {
+        mj_webconf_stop();
+        s_webconf_active = false;
+    }
+    esp_err_t err = mj_transfer_start(mj_transfer_cb, NULL);
+    if (err == ESP_OK) {
+        s_transfer_started = true;
+    } else {
+        ESP_LOGE(MJ_TAG, "传输层恢复失败: %s", esp_err_to_name(err));
+    }
+    go_home();
 }
 
 static void settings_key(bsp_btn_t btn)
 {
+    if (s_set_phase == SET_OPENING) return; /* 正在开启:按键暂存队列,换页后生效 */
+
+    if (s_set_phase == SET_ERROR) {
+        switch (btn) {
+        case BSP_BTN_UP:
+        case BSP_BTN_DOWN:
+            ui_focus_move((btn == BSP_BTN_DOWN) ? 1 : -1, s_focus_cnt);
+            break;
+        case BSP_BTN_OK:
+            if (s_focus_idx == 0) settings_exit();
+            else settings_begin(); /* 重试 */
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    /* READY:0=返回 1=重置(二次确认交互不变) */
     switch (btn) {
     case BSP_BTN_UP:
     case BSP_BTN_DOWN: {
         int dir = (btn == BSP_BTN_DOWN) ? 1 : -1;
-        if (s_editing) {
-            /* 逐字符编辑:UP/DOWN 改当前字符(A-Z 0-9 循环) */
-            const char *set = MJ_NICK_CHARS;
-            size_t n = MJ_NICK_CHAR_N;
-            int cur = 0;
-            for (size_t i = 0; i < n; i++) {
-                if (set[i] == s_name_edit[s_edit_idx]) cur = (int)i;
-            }
-            int next = (cur + dir + (int)n) % (int)n;
-            s_name_edit[s_edit_idx] = set[next];
+        if (s_reset_confirm) { /* 二次确认中:UP/DOWN 取消 */
+            s_reset_confirm = false;
             if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                settings_refresh_name();
+                timer_kill(&s_t_blink);
+                settings_refresh_reset();
+                focus_move_wrap(dir, s_focus_cnt);
                 bsp_lvgl_unlock();
             }
         } else {
-            if (s_reset_confirm) { /* 二次确认中:UP/DOWN 取消 */
-                s_reset_confirm = false;
-                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                    timer_kill(&s_t_blink);
-                    settings_refresh_reset();
-                    focus_move_wrap(dir, s_focus_cnt);
-                    bsp_lvgl_unlock();
-                }
-            } else {
-                ui_focus_move(dir, s_focus_cnt);
-            }
+            ui_focus_move(dir, s_focus_cnt);
         }
         break;
     }
     case BSP_BTN_OK:
-        if (s_editing) {
-            if (s_edit_idx + 1 >= MJ_NAME_STORE_MAX) {
-                /* 末位 OK 退出编辑并保存 */
-                memcpy(s_name, s_name_edit, MJ_NAME_STORE_MAX);
-                s_name[MJ_NAME_STORE_MAX] = '\0';
-                s_editing = false;
-                save_or_log();
-                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                    settings_refresh_name();
-                    bsp_lvgl_unlock();
-                }
-            } else {
-                s_edit_idx++;
-                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                    settings_refresh_name();
-                    bsp_lvgl_unlock();
-                }
-            }
-        } else if (s_reset_confirm) {
+        if (s_reset_confirm) {
             /* 再 OK=执行重置 30000 并保存 */
             s_reset_confirm = false;
             s_score = MJ_SCORE_INITIAL;
@@ -1172,12 +1277,7 @@ static void settings_key(bsp_btn_t btn)
                 bsp_lvgl_unlock();
             }
         } else if (s_focus_idx == 0) {
-            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                build_home();
-                bsp_lvgl_unlock();
-            }
-        } else if (s_focus_idx == 1) {
-            settings_enter_edit();
+            settings_exit();
         } else {
             /* 选中重置:进入二次确认,值红闪 */
             s_reset_confirm = true;
@@ -1199,7 +1299,6 @@ static void go_home(void)
 {
     s_send_phase = SEND_WAIT;
     s_commit_seen = false;
-    s_editing = false;
     s_reset_confirm = false;
     s_value_mode = false;
     if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
@@ -1236,10 +1335,7 @@ static void handle_key(bsp_btn_t btn)
                     bsp_lvgl_unlock();
                 }
             } else if (s_focus_idx == 2) {
-                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                    build_settings();
-                    bsp_lvgl_unlock();
-                }
+                settings_begin(); /* 页面任务内阻塞序列:停传输→正在开启→配网→QR/失败 */
             }
         }
         break;
@@ -1426,9 +1522,16 @@ static void mj_page_task(void *arg)
             if (s_state == PG_SENDING && s_send_phase == SEND_SUCCESS) go_home();
             break;
         case MJ_EV_REFRESH: {
+            /* 网页保存昵称后的屏上刷新(R3):信箱非空即取(页面任务独占写
+             * s_name;saved 回调只在 httpd 任务写信箱,无共享写者)。 */
+            if (s_name_incoming[0] != '\0') {
+                memcpy(s_name, s_name_incoming, sizeof(s_name));
+                s_name_incoming[0] = '\0';
+            }
             if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
                 ui_refresh_score();
                 if (s_ui.home_name) lv_label_set_text(s_ui.home_name, s_name);
+                if (s_ui.set_name) lv_label_set_text(s_ui.set_name, s_name);
                 bsp_lvgl_unlock();
             }
             break;
@@ -1450,9 +1553,11 @@ void demo_mahjong_enter(void)
     s_state = PG_HOME;
     s_send_phase = SEND_WAIT;
     s_commit_seen = false;
-    s_editing = false;
     s_reset_confirm = false;
     s_value_mode = false;
+    s_set_phase = SET_OPENING;
+    s_webconf_active = false;
+    s_name_incoming[0] = '\0';
     s_score = MJ_SCORE_INITIAL;
     s_name[0] = '\0';
     build_home();
@@ -1460,7 +1565,7 @@ void demo_mahjong_enter(void)
 
 void demo_mahjong_exit(void)
 {
-    /* main.c 持 LVGL 锁调用;此前 stop 已停任务/定时器/传输 */
+    /* main.c 持 LVGL 锁调用;此前 stop 已停任务/定时器/传输/配网 */
     timers_delete_all();
     popup_close();
     if (s_scr) {
@@ -1470,11 +1575,18 @@ void demo_mahjong_exit(void)
     memset(&s_ui, 0, sizeof(s_ui));
     s_focus_cnt = 0;
     s_state = PG_HOME;
+    s_set_phase = SET_OPENING;
+    s_webconf_active = false; /* 防御复位:正常路径 stop 已拆 */
 }
 
 esp_err_t demo_mahjong_start(void)
 {
     if (s_queue || s_page_task || s_page_active) return ESP_ERR_INVALID_STATE;
+
+    /* 网页配网接缝注册(T6):save 钩子保分数写昵称;saved 回调经信箱+
+     * MJ_EV_REFRESH 在页面任务持锁刷新屏上昵称。 */
+    mj_webconf_set_save_hook(settings_webconf_save);
+    mj_webconf_set_on_nickname_saved(settings_webconf_saved);
 
     s_queue = xQueueCreate(MJ_QUEUE_DEPTH, sizeof(mj_page_event_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
@@ -1549,6 +1661,13 @@ esp_err_t demo_mahjong_stop(void)
         timers_delete_all();
         popup_close();
         bsp_lvgl_unlock();
+    }
+
+    /* 2a) 设置配网会话若仍活跃(异常路径直达 stop):先拆 AP/httpd/DNS。
+     * 内部有 DNS 任务应答等待,与步骤 3 同属慢操作,不得持 LVGL 锁。 */
+    if (s_webconf_active) {
+        mj_webconf_stop();
+        s_webconf_active = false;
     }
 
     /* 3) 传输停止(内部有握手,不持 LVGL 锁)。必须先于队列删除:
