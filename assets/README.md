@@ -17,6 +17,11 @@ Store reusable font files and generated font sources in `fonts/`.
 - Check Flash and internal-RAM impact before adding a font; the ESP32-C3 has no PSRAM.
 - Do not commit fonts whose license does not permit redistribution.
 
+| File | Format | Use and source |
+| --- | --- | --- |
+| [`fonts/app_font_20.c`](fonts/app_font_20.c) | LVGL 9 bitmap font source, 20 px, 4 bpp, uncompressed | Mahjong scorer page labels: printable ASCII, the plus-minus sign, and the CJK code points listed in [`fonts/mahjong-font-inventory.txt`](fonts/mahjong-font-inventory.txt). Generated from Noto Sans CJK SC (SIL Open Font License 1.1) with `lv_font_conv` 1.5.3; regenerate with [`fonts/gen-fonts.sh`](fonts/gen-fonts.sh). Compiled into the `main` component. |
+| [`fonts/app_font_40.c`](fonts/app_font_40.c) | LVGL 9 bitmap font source, 40 px, 4 bpp, uncompressed | Mahjong scorer large score display: digits, the minus sign, and three single-character markers (parent/child/score, U+4EB2, U+5B50, U+5206). Same source and command as `app_font_20`. |
+
 ## Images
 
 Store reusable source images and generated display assets in `images/`.

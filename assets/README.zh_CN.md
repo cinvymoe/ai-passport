@@ -15,6 +15,11 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+| 文件 | 格式 | 用途与来源 |
+| --- | --- | --- |
+| [`fonts/app_font_20.c`](fonts/app_font_20.c) | LVGL 9 位图字体源码，20 px，4 bpp，未压缩 | 麻将记分页面文案：可打印 ASCII、`±` 及 [`fonts/mahjong-font-inventory.txt`](fonts/mahjong-font-inventory.txt) 所列 CJK 码点。源字体 Noto Sans CJK SC（SIL Open Font License 1.1），`lv_font_conv` 1.5.3 生成；用 [`fonts/gen-fonts.sh`](fonts/gen-fonts.sh) 复现。编入 `main` 组件。 |
+| [`fonts/app_font_40.c`](fonts/app_font_40.c) | LVGL 9 位图字体源码，40 px，4 bpp，未压缩 | 麻将记分大分数显示：数字 `0-9`、`-` 及 亲/子/分。来源与命令同 `app_font_20`。 |
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。

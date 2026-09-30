@@ -111,6 +111,18 @@ run_static_checks() {
         tests/test_bsp_es8311_sleep_check.c components/bsp/src/bsp_es8311_sleep_check.c \
         -o "${test_dir}/test_bsp_es8311_sleep_check"
     "${test_dir}/test_bsp_es8311_sleep_check"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mahjong_score.c main/mahjong_score.c \
+        -o "${test_dir}/test_mahjong_score"
+    "${test_dir}/test_mahjong_score"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mahjong_proto.c main/mahjong_proto.c \
+        -o "${test_dir}/test_mahjong_proto"
+    "${test_dir}/test_mahjong_proto"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Itests/demo_stubs -Imain \
+        tests/test_mahjong_store.c main/mahjong_store.c \
+        -o "${test_dir}/test_mahjong_store"
+    "${test_dir}/test_mahjong_store"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
         tests/test_bsp_battery.c -o "${test_dir}/test_bsp_battery"
