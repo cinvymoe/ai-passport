@@ -7,6 +7,8 @@
 #define MJ_FRAME_FIXED    12u /* magic+version+type+tid+amount+name_len */
 #define MJ_FRAME_CRC_LEN  2u
 #define MJ_FRAME_MAX      (MJ_FRAME_FIXED + (size_t)MJ_NAME_MAX + MJ_FRAME_CRC_LEN)
+#define MJ_ADJUST_FIXED   14u /* magic+version+type+tid16+delta+score+name_len */
+#define MJ_ADJUST_MAX     (MJ_ADJUST_FIXED + (size_t)MJ_NAME_MAX + MJ_FRAME_CRC_LEN)
 #define MJ_DEDUP_SLOTS    8u
 
 /* CRC16-CCITT: poly 0x1021, init 0xFFFF, MSB-first, no reflection,
@@ -138,6 +140,109 @@ bool mj_frame_decode(const uint8_t *buf, size_t len, mj_frame_t *out)
     }
 
     memcpy(out->name, &buf[MJ_FRAME_FIXED], name_len);
+    out->name[name_len] = '\0';
+
+    return true;
+}
+
+size_t mj_proto_encode_adjust(const mj_adjust_t *a, uint8_t *buf, size_t cap)
+{
+    size_t name_len;
+    size_t total;
+    uint16_t crc;
+
+    if (a == NULL || buf == NULL) {
+        return 0;
+    }
+
+    name_len = 0;
+    while (name_len <= MJ_NAME_MAX && a->name[name_len] != '\0') {
+        name_len++;
+    }
+    if (name_len > MJ_NAME_MAX) {
+        return 0;
+    }
+
+    total = MJ_ADJUST_FIXED + name_len + MJ_FRAME_CRC_LEN;
+    if (cap < total) {
+        return 0;
+    }
+
+    buf[0] = (uint8_t)MJ_PROTO_MAGIC;
+    buf[1] = (uint8_t)MJ_PROTO_VERSION;
+    buf[2] = (uint8_t)MJ_FRAME_ADJUST;
+    buf[3] = (uint8_t)(a->tid & 0xFFu);
+    buf[4] = (uint8_t)((a->tid >> 8) & 0xFFu);
+    buf[5] = (uint8_t)((uint32_t)a->delta & 0xFFu);
+    buf[6] = (uint8_t)(((uint32_t)a->delta >> 8) & 0xFFu);
+    buf[7] = (uint8_t)(((uint32_t)a->delta >> 16) & 0xFFu);
+    buf[8] = (uint8_t)(((uint32_t)a->delta >> 24) & 0xFFu);
+    buf[9] = (uint8_t)((uint32_t)a->score & 0xFFu);
+    buf[10] = (uint8_t)(((uint32_t)a->score >> 8) & 0xFFu);
+    buf[11] = (uint8_t)(((uint32_t)a->score >> 16) & 0xFFu);
+    buf[12] = (uint8_t)(((uint32_t)a->score >> 24) & 0xFFu);
+    buf[13] = (uint8_t)name_len;
+    if (name_len > 0u) {
+        memcpy(&buf[MJ_ADJUST_FIXED], a->name, name_len);
+    }
+
+    crc = mj_crc16_ccitt(buf, MJ_ADJUST_FIXED + name_len);
+    buf[MJ_ADJUST_FIXED + name_len] = (uint8_t)(crc & 0xFFu);
+    buf[MJ_ADJUST_FIXED + name_len + 1u] = (uint8_t)((crc >> 8) & 0xFFu);
+
+    return total;
+}
+
+bool mj_proto_decode_adjust(const uint8_t *buf, size_t len, mj_adjust_t *out)
+{
+    size_t name_len;
+    size_t total;
+    uint16_t crc_stored;
+    uint16_t crc_calc;
+
+    if (buf == NULL || out == NULL) {
+        return false;
+    }
+    if (len < MJ_ADJUST_FIXED + MJ_FRAME_CRC_LEN) {
+        return false;
+    }
+    if (buf[0] != (uint8_t)MJ_PROTO_MAGIC) {
+        return false;
+    }
+    if (buf[1] != (uint8_t)MJ_PROTO_VERSION) {
+        return false;
+    }
+    if (buf[2] != (uint8_t)MJ_FRAME_ADJUST) {
+        return false;
+    }
+
+    name_len = buf[13];
+    if (name_len > (size_t)MJ_NAME_MAX) {
+        return false;
+    }
+
+    total = MJ_ADJUST_FIXED + name_len + MJ_FRAME_CRC_LEN;
+    if (len != total) {
+        return false;
+    }
+
+    crc_stored = (uint16_t)(buf[total - 2u] | ((uint16_t)buf[total - 1u] << 8));
+    crc_calc = mj_crc16_ccitt(buf, total - MJ_FRAME_CRC_LEN);
+    if (crc_stored != crc_calc) {
+        return false;
+    }
+
+    out->tid = (uint16_t)((uint16_t)buf[3] | ((uint16_t)buf[4] << 8));
+    out->delta = (int32_t)((uint32_t)buf[5] |
+                           ((uint32_t)buf[6] << 8) |
+                           ((uint32_t)buf[7] << 16) |
+                           ((uint32_t)buf[8] << 24));
+    out->score = (int32_t)((uint32_t)buf[9] |
+                           ((uint32_t)buf[10] << 8) |
+                           ((uint32_t)buf[11] << 16) |
+                           ((uint32_t)buf[12] << 24));
+
+    memcpy(out->name, &buf[MJ_ADJUST_FIXED], name_len);
     out->name[name_len] = '\0';
 
     return true;

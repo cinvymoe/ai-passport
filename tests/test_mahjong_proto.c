@@ -1,17 +1,26 @@
 /* Host test for main/mahjong_proto.{c,h} (task T2).
  *
- * Wire format (little-endian):
+ * Wire format (little-endian), OFFER/COMMITTED, max frame 30 bytes:
  *   [0]=0xA5 magic [1]=version(1) [2]=type(1=OFFER,2=COMMITTED)
  *   [3..6]=tid u32 [7..10]=amount i32(>0) [11]=name_len(0..16)
  *   [12..12+n-1]=name UTF-8 (no NUL)
  *   [len-2..len-1]=crc16_ccitt(init 0xFFFF, poly 0x1021) over all prior bytes
+ *
+ * ADJUST (type 3) uses a dedicated layout, max frame 32 bytes:
+ *   [0]=0xA5 magic [1]=version(1) [2]=type(3)
+ *   [3..4]=tid u16 [5..8]=delta i32(any) [9..12]=score i32(any)
+ *   [13]=name_len(0..16) [14..14+n-1]=name UTF-8 (no NUL)
+ *   [len-2..len-1]=crc16_ccitt over all prior bytes
  */
 #include <assert.h>
+#include <limits.h>
 #include <string.h>
 #include "mahjong_proto.h"
 
 #define FRAME_OFFER_MIN 14u /* 12 header + 0 name + 2 crc */
 #define FRAME_MAX       30u
+#define ADJUST_MIN      16u /* 14 header + 0 name + 2 crc */
+#define ADJUST_MAX      32u
 
 static uint16_t crc_ref(const uint8_t *data, size_t len)
 {
@@ -39,6 +48,7 @@ int main(void)
     assert(MJ_PROTO_VERSION == 1u);
     assert(MJ_NAME_MAX == 16);
     assert((int)MJ_RSSI_THRESHOLD_DBM == -15);
+    assert((int)MJ_FRAME_ADJUST == 3);
 
     /* --- encode -> decode roundtrip: OFFER, empty name --- */
     {
@@ -163,7 +173,9 @@ int main(void)
 
         f.type = (mj_frame_type_t)0;
         assert(mj_frame_encode(&f, buf, sizeof(buf)) == 0);
-        f.type = (mj_frame_type_t)3;
+        f.type = MJ_FRAME_ADJUST; /* type 3 exists but is the wrong codec */
+        assert(mj_frame_encode(&f, buf, sizeof(buf)) == 0);
+        f.type = (mj_frame_type_t)4; /* unknown type */
         assert(mj_frame_encode(&f, buf, sizeof(buf)) == 0);
     }
 
@@ -274,6 +286,220 @@ int main(void)
         assert(mj_frame_encode(&f, buf, sizeof(buf)) == sizeof(buf));
         assert(!mj_frame_decode(buf, sizeof(buf), NULL));
         assert(mj_frame_decode(buf, sizeof(buf), &d));
+    }
+
+    /* --- ADJUST: roundtrip with negative delta (spec scenario) --- */
+    {
+        mj_adjust_t a = { 0 };
+        mj_adjust_t d = { 0 };
+        uint8_t buf[ADJUST_MAX];
+        size_t n;
+
+        a.tid = 0xABCDu;
+        a.delta = -1000;
+        a.score = 29000;
+        strcpy(a.name, "MJ-1A2B"); /* 7 chars */
+
+        memset(buf, 0xEE, sizeof(buf));
+        n = mj_proto_encode_adjust(&a, buf, sizeof(buf));
+        assert(n == 14u + 7u + 2u);
+
+        /* byte-level wire layout checks */
+        assert(buf[0] == 0xA5u);
+        assert(buf[1] == 1u);
+        assert(buf[2] == 3u);
+        assert(buf[3] == 0xCDu && buf[4] == 0xABu); /* tid u16 LE */
+        assert(buf[5] == 0x18u && buf[6] == 0xFCu &&
+               buf[7] == 0xFFu && buf[8] == 0xFFu); /* -1000 = 0xFFFFFC18 */
+        assert(buf[9] == 0x48u && buf[10] == 0x71u &&
+               buf[11] == 0x00u && buf[12] == 0x00u); /* 29000 = 0x7148 */
+        assert(buf[13] == 7u);
+        assert(memcmp(&buf[14], "MJ-1A2B", 7) == 0);
+        /* trailing CRC over all prior bytes, stored LE */
+        assert(mj_crc16_ccitt(buf, n - 2) ==
+               (uint16_t)(buf[n - 2] | ((uint16_t)buf[n - 1] << 8)));
+
+        assert(mj_proto_decode_adjust(buf, n, &d));
+        assert(d.tid == 0xABCDu);
+        assert(d.delta == -1000);
+        assert(d.score == 29000);
+        assert(strcmp(d.name, "MJ-1A2B") == 0);
+    }
+
+    /* --- ADJUST: negative score, empty name --- */
+    {
+        mj_adjust_t a = { 0 };
+        mj_adjust_t d = { 0 };
+        uint8_t buf[ADJUST_MAX];
+        size_t n;
+
+        a.tid = 0x0001u;
+        a.delta = 100;
+        a.score = -29000;
+        a.name[0] = '\0';
+
+        n = mj_proto_encode_adjust(&a, buf, sizeof(buf));
+        assert(n == ADJUST_MIN);
+
+        assert(mj_proto_decode_adjust(buf, n, &d));
+        assert(d.tid == 0x0001u);
+        assert(d.delta == 100);
+        assert(d.score == -29000);
+        assert(d.name[0] == '\0');
+    }
+
+    /* --- ADJUST: extremes and 16-byte name round-trip exactly --- */
+    {
+        mj_adjust_t a = { 0 };
+        mj_adjust_t d = { 0 };
+        uint8_t buf[ADJUST_MAX];
+        size_t n;
+
+        a.tid = 0xFFFFu;
+        a.delta = INT32_MIN;
+        a.score = INT32_MAX;
+        strcpy(a.name, "ABCDEFGHIJKLMNOP");
+
+        n = mj_proto_encode_adjust(&a, buf, sizeof(buf));
+        assert(n == ADJUST_MAX);
+        assert(buf[13] == 16u);
+
+        assert(mj_proto_decode_adjust(buf, n, &d));
+        assert(d.tid == 0xFFFFu);
+        assert(d.delta == INT32_MIN);
+        assert(d.score == INT32_MAX);
+        assert(strcmp(d.name, "ABCDEFGHIJKLMNOP") == 0);
+    }
+
+    /* --- ADJUST: capacity, invalid name, NULL args --- */
+    {
+        mj_adjust_t a = { 0 };
+        mj_adjust_t d = { 0 };
+        uint8_t buf[ADJUST_MAX];
+        size_t need;
+
+        a.tid = 7u;
+        a.delta = -1;
+        a.score = 2;
+        strcpy(a.name, "AB");
+        need = 14u + 2u + 2u;
+
+        assert(mj_proto_encode_adjust(NULL, buf, sizeof(buf)) == 0);
+        assert(mj_proto_encode_adjust(&a, NULL, sizeof(buf)) == 0);
+        assert(mj_proto_encode_adjust(&a, buf, need - 1u) == 0);
+        assert(mj_proto_encode_adjust(&a, buf, need) == need);
+
+        memset(a.name, 'X', MJ_NAME_MAX + 1); /* 17 bytes, no NUL */
+        assert(mj_proto_encode_adjust(&a, buf, sizeof(buf)) == 0);
+
+        a.name[0] = '\0';
+        assert(!mj_proto_decode_adjust(NULL, ADJUST_MIN, &d));
+        assert(!mj_proto_decode_adjust(buf, ADJUST_MIN, NULL));
+    }
+
+    /* --- ADJUST: corrupted payload rejected by CRC (spec scenario) --- */
+    {
+        mj_adjust_t a = { 0 };
+        mj_adjust_t d = { 0 };
+        uint8_t buf[ADJUST_MAX];
+        size_t n;
+
+        a.tid = 0x1234u;
+        a.delta = -1000;
+        a.score = 29000;
+        strcpy(a.name, "MJ-1A2B");
+        n = mj_proto_encode_adjust(&a, buf, sizeof(buf));
+
+        assert(mj_proto_decode_adjust(buf, n, &d)); /* baseline passes */
+
+        buf[9] ^= 0x01u; /* flip one score payload byte */
+        assert(!mj_proto_decode_adjust(buf, n, &d));
+        buf[9] ^= 0x01u;
+
+        buf[n - 1] ^= 0x80u; /* corrupt the stored CRC itself */
+        assert(!mj_proto_decode_adjust(buf, n, &d));
+        buf[n - 1] ^= 0x80u;
+        assert(mj_proto_decode_adjust(buf, n, &d));
+
+        /* short and over-long buffers */
+        assert(!mj_proto_decode_adjust(buf, n - 1u, &d));
+        assert(!mj_proto_decode_adjust(buf, n + 1u, &d));
+        assert(!mj_proto_decode_adjust(buf, 0u, &d));
+    }
+
+    /* --- ADJUST: wrong codec and bad type/length rejected --- */
+    {
+        mj_frame_t f = { 0 };
+        mj_frame_t fd = { 0 };
+        mj_adjust_t a = { 0 };
+        mj_adjust_t d = { 0 };
+        uint8_t buf[32];
+        size_t n;
+
+        /* a valid ADJUST frame must NOT decode through the OFFER codec */
+        a.tid = 0xBEEFu;
+        a.delta = -1;
+        a.score = -2;
+        strcpy(a.name, "XY");
+        n = mj_proto_encode_adjust(&a, buf, sizeof(buf));
+        assert(!mj_frame_decode(buf, n, &fd));
+
+        /* a valid OFFER frame must NOT decode through the ADJUST codec */
+        f.type = MJ_FRAME_OFFER;
+        f.tid = 0xBEEFu;
+        f.amount = 100;
+        strcpy(f.name, "XY");
+        n = mj_frame_encode(&f, buf, sizeof(buf));
+        assert(!mj_proto_decode_adjust(buf, n, &a));
+
+        /* CRC-consistent ADJUST-sized frames with every invalid type: rejected */
+        {
+            uint8_t bad[ADJUST_MIN];
+            uint16_t crc;
+            int bad_type;
+
+            for (bad_type = 0; bad_type <= 4; bad_type++) {
+                if (bad_type == 3) {
+                    continue; /* 3 is the one valid type */
+                }
+                bad[0] = 0xA5u;
+                bad[1] = 1u;
+                bad[2] = (uint8_t)bad_type;
+                bad[3] = 0x34u;
+                bad[4] = 0x12u;
+                bad[5] = 0x18u;
+                bad[6] = 0xFCu;
+                bad[7] = 0xFFu;
+                bad[8] = 0xFFu;
+                bad[9] = 0x48u;
+                bad[10] = 0x71u;
+                bad[11] = 0x00u;
+                bad[12] = 0x00u;
+                bad[13] = 0u;
+                crc = crc_ref(bad, 14u);
+                bad[14] = (uint8_t)(crc & 0xFFu);
+                bad[15] = (uint8_t)(crc >> 8);
+                assert(!mj_proto_decode_adjust(bad, sizeof(bad), &d));
+            }
+
+            /* bad magic / bad version */
+            bad[2] = 3u;
+            bad[13] = 0u;
+            crc = crc_ref(bad, 14u);
+            bad[14] = (uint8_t)(crc & 0xFFu);
+            bad[15] = (uint8_t)(crc >> 8);
+            bad[0] = 0x5Au;
+            assert(!mj_proto_decode_adjust(bad, sizeof(bad), &d));
+            bad[0] = 0xA5u;
+            bad[1] = 2u;
+            assert(!mj_proto_decode_adjust(bad, sizeof(bad), &d));
+            bad[1] = 1u;
+            assert(mj_proto_decode_adjust(bad, sizeof(bad), &d));
+
+            /* lying name_len (> 16): rejected before CRC even matters */
+            bad[13] = 17u;
+            assert(!mj_proto_decode_adjust(bad, sizeof(bad), &d));
+        }
     }
 
     /* --- RSSI gate: threshold is inclusive --- */
