@@ -26,3 +26,5 @@
 #define MJT_RESET_TO    "重置为30000"
 #define MJT_NICKNAME    "昵称"
 #define MJT_SCORE_UNIT  "分"
+#define MJT_ADJUST_NOTIFY "对方调整"
+#define MJT_CUR_SCORE     "当前分数"

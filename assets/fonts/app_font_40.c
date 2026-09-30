@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 40 px
  * Bpp: 4
- * Opts: --font /tmp/opencode/notosanssc-xbbkN3.otf --range 0x2D,0x30-0x39,0x4EB2,0x5B50,0x5206 --size 40 --bpp 4 --format lvgl --no-compress --lv-font-name app_font_40 --lv-include lvgl.h --output assets/fonts/app_font_40.c
+ * Opts: --font /tmp/opencode/notosanssc-t6RIvW.otf --range 0x2D,0x30-0x39,0x4EB2,0x5B50,0x5206 --size 40 --bpp 4 --format lvgl --no-compress --lv-font-name app_font_40 --lv-include lvgl.h --output assets/fonts/app_font_40.c
  ******************************************************************************/
 
 #ifdef LV_LVGL_H_INCLUDE_SIMPLE

@@ -1,23 +1,35 @@
 /* Mahjong near-field ESP-NOW transfer (task T4).
  *
- * Broadcast-only transport for mj_frame_t payloads between two nearby
- * devices. The page (demo start) must call demo_radio_nvs_prepare() and
+ * Broadcast-only transport for mj_frame_t (OFFER/COMMITTED) and mj_adjust_t
+ * (ADJUST reminder, task T3) payloads between two nearby devices. The page
+ * (demo start) must call demo_radio_nvs_prepare() and
  * demo_radio_network_prepare() BEFORE mj_transfer_start(); this module owns
  * the Wi-Fi STA radio (RAM storage, channel 1) and ESP-NOW for its lifetime
  * and tears everything down in mj_transfer_stop().
  *
  * Receive path: the ESP-NOW recv callback (Wi-Fi task context) only decodes
- * and enqueues the frame; a dedicated worker task delivers events to the
- * user callback, so user code never runs in radio context.
+ * (OFFER/COMMITTED or ADJUST, by frame type) and enqueues the event; a
+ * dedicated worker task delivers events to the user callback, so user code
+ * never runs in radio context.
  */
 #pragma once
 #include "esp_err.h"
 #include "mahjong_proto.h"
 
+/* 事件类别:按帧型分支解码后标记,页面据此分派。 */
+typedef enum {
+    MJ_XFER_FRAME = 0,    /* OFFER/COMMITTED 交易帧 */
+    MJ_XFER_ADJUST,       /* ADJUST 提醒帧(T3) */
+} mj_transfer_kind_t;
+
 /* One decoded inbound frame plus the receive-side RSSI measurement. */
 typedef struct {
-    mj_frame_t frame;     /* 已解码 */
-    int8_t     rssi_dbm;  /* 收帧时接收端测得 */
+    mj_transfer_kind_t kind;
+    union {
+        mj_frame_t  frame;    /* kind == MJ_XFER_FRAME */
+        mj_adjust_t adjust;   /* kind == MJ_XFER_ADJUST */
+    } u;
+    int8_t     rssi_dbm;      /* 收帧时接收端测得 */
 } mj_transfer_event_t;
 
 /* Called from the transfer worker task (never radio/LVGL context).
@@ -39,3 +51,9 @@ esp_err_t mj_transfer_stop(void);
  * from esp_now_send(); ESP_ERR_INVALID_STATE when not started,
  * ESP_ERR_INVALID_ARG for NULL/undecodable frames. */
 esp_err_t mj_transfer_send(const mj_frame_t *f);
+
+/* Encode an ADJUST reminder (T3) and broadcast it, following the exact
+ * mj_transfer_send path. ESP_ERR_INVALID_STATE when not started (callers
+ * skip silently; the local adjustment stands), ESP_ERR_INVALID_ARG for
+ * NULL/unencodable payloads. */
+esp_err_t mj_transfer_send_adjust(const mj_adjust_t *a);

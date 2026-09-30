@@ -22,7 +22,8 @@ static const char *TAG = "mj_transfer";
 #define MJ_XFER_STACK_SIZE          5120  /* worker 栈 5 KB(tasks.md 规定) */
 #define MJ_XFER_PRIORITY            4
 #define MJ_TRANSFER_STOP_TIMEOUT_MS 2000  /* worker 退出握手超时,同 demo_audio */
-#define MJ_FRAME_BUF_LEN            30    /* 协议最大帧长(mahjong_proto.h) */
+#define MJ_FRAME_BUF_LEN            30    /* OFFER/COMMITTED 最大帧长(mahjong_proto.c) */
+#define MJ_ADJUST_BUF_LEN           32    /* ADJUST 最大帧长(T3,mahjong_proto.c) */
 
 #define WORKER_NOTIFY_EVENT 1
 #define WORKER_NOTIFY_STOP  2
@@ -45,6 +46,11 @@ static bool s_wifi_started;
 static bool s_espnow_inited;
 static bool s_recv_registered;
 static bool s_send_registered;
+
+/* 广播对端:send/adjust 两条发送路径共用 */
+static const uint8_t s_broadcast[ESP_NOW_ETH_ALEN] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+};
 
 static void event_push(const mj_transfer_event_t *ev)
 {
@@ -95,7 +101,14 @@ static void on_espnow_recv(const esp_now_recv_info_t *info,
     int8_t rssi = info->rx_ctrl->rssi;
     if (rssi >= 0) return; /* W1 审查 #4:rssi >= 0 视为无效测量,整帧丢弃 */
     mj_transfer_event_t ev;
-    if (!mj_frame_decode(data, (size_t)len, &ev.frame)) return; /* 坏帧丢弃 */
+    /* 按帧型分支解码(T3):先 OFFER/COMMITTED,再 ADJUST;都不合法即坏帧丢弃 */
+    if (mj_frame_decode(data, (size_t)len, &ev.u.frame)) {
+        ev.kind = MJ_XFER_FRAME;
+    } else if (mj_proto_decode_adjust(data, (size_t)len, &ev.u.adjust)) {
+        ev.kind = MJ_XFER_ADJUST;
+    } else {
+        return; /* 坏帧丢弃 */
+    }
     ev.rssi_dbm = rssi;
     event_push(&ev);
     xTaskNotify(s_worker, WORKER_NOTIFY_EVENT, eSetValueWithOverwrite);
@@ -242,13 +255,22 @@ esp_err_t mj_transfer_stop(void)
 
 esp_err_t mj_transfer_send(const mj_frame_t *f)
 {
-    static const uint8_t broadcast[ESP_NOW_ETH_ALEN] = {
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    };
     if (!s_active) return ESP_ERR_INVALID_STATE;
     if (!f) return ESP_ERR_INVALID_ARG;
-    uint8_t buf[MJ_FRAME_BUF_LEN]; /* 30 字节栈缓冲,恰好容纳最大帧 */
+    uint8_t buf[MJ_FRAME_BUF_LEN]; /* 30 字节栈缓冲:OFFER/COMMITTED 最大帧 */
     size_t len = mj_frame_encode(f, buf, sizeof(buf));
     if (len == 0) return ESP_ERR_INVALID_ARG;
-    return esp_now_send(broadcast, buf, len);
+    return esp_now_send(s_broadcast, buf, len);
+}
+
+esp_err_t mj_transfer_send_adjust(const mj_adjust_t *a)
+{
+    /* 与 mj_transfer_send 完全同路径:active 守卫 → NULL 守卫 → 编码 → 广播。
+     * 编码在调用者上下文完成(页面任务/lv_timer),非阻塞;esp_now_send 仅入队。 */
+    if (!s_active) return ESP_ERR_INVALID_STATE;
+    if (!a) return ESP_ERR_INVALID_ARG;
+    uint8_t buf[MJ_ADJUST_BUF_LEN]; /* 32 字节栈缓冲:ADJUST 最大帧 */
+    size_t len = mj_proto_encode_adjust(a, buf, sizeof(buf));
+    if (len == 0) return ESP_ERR_INVALID_ARG;
+    return esp_now_send(s_broadcast, buf, len);
 }

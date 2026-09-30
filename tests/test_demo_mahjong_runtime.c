@@ -136,6 +136,8 @@ static esp_now_recv_cb_t mjrt_recv_cb;
 static esp_now_send_cb_t mjrt_send_cb;
 static unsigned mjrt_sends;
 static mj_frame_t mjrt_last_sent;
+static bool mjrt_last_was_adjust;      /* T3:最后一次发送是否为 ADJUST 帧 */
+static mj_adjust_t mjrt_last_sent_adjust;
 
 esp_err_t esp_now_init(void) {
     assert(!mjrt_espnow_live && mjrt_wifi_running);
@@ -184,8 +186,12 @@ esp_err_t esp_now_del_peer(const uint8_t *peer_addr) {
 }
 esp_err_t esp_now_send(const uint8_t *peer_addr, const uint8_t *data, size_t len) {
     (void)peer_addr;
-    assert(mjrt_espnow_live && mjrt_peer_live && data && len > 0 && len <= 30);
-    assert(mj_frame_decode(data, len, &mjrt_last_sent));
+    /* T3:ADJUST 最大帧 32 字节;两种编解码按帧型分支解码 */
+    assert(mjrt_espnow_live && mjrt_peer_live && data && len > 0 && len <= 32);
+    mjrt_last_was_adjust = !mj_frame_decode(data, len, &mjrt_last_sent);
+    if (mjrt_last_was_adjust) {
+        assert(mj_proto_decode_adjust(data, len, &mjrt_last_sent_adjust));
+    }
     mjrt_sends++;
     return ESP_OK;
 }
@@ -206,6 +212,18 @@ static void mjrt_inject(const mj_frame_t *frame, int8_t rssi)
 {
     uint8_t buf[30];
     size_t len = mj_frame_encode(frame, buf, sizeof(buf));
+    assert(len > 0);
+    mjrt_rx.rssi = rssi;
+    assert(mjrt_recv_cb);
+    mjrt_recv_cb(&mjrt_info, buf, (int)len);
+    mjrt_pump();
+}
+
+/* T3:注入 ADJUST 提醒帧(32 字节布局,经 recv 回调走真实解码路径) */
+static void mjrt_inject_adjust(const mj_adjust_t *a, int8_t rssi)
+{
+    uint8_t buf[32];
+    size_t len = mj_proto_encode_adjust(a, buf, sizeof(buf));
     assert(len > 0);
     mjrt_rx.rssi = rssi;
     assert(mjrt_recv_cb);
@@ -473,6 +491,98 @@ int main(void)
     assert(mj_store_load(&stored_score, stored_name,
                          sizeof(stored_name)) == ESP_OK);
     assert(stored_score == MJ_SCORE_INITIAL);        /* R6:重置确认持久化 */
+    mjrt_shutdown();
+
+    /* ── 11) R-ADJ2:ADJUST 确认即本地生效 + 非阻塞广播(新 tid/delta/新分/昵称) ── */
+    nvs_stub_reset();
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL);
+    mjrt_key(BSP_BTN_DOWN);                          /* HOME 焦点 → 调整 */
+    mjrt_key(BSP_BTN_OK);                            /* → ADJUST,默认 +1000 */
+    assert(s_state == PG_ADJUST);
+    mjrt_key(BSP_BTN_DOWN);                          /* 焦点 → -1000 */
+    sends_before = mjrt_sends;
+    mjrt_key(BSP_BTN_OK);                            /* 执行 -1000 */
+    assert(s_score == MJ_SCORE_INITIAL - 1000);      /* 本地先生效 */
+    assert(mj_store_load(&stored_score, stored_name,
+                         sizeof(stored_name)) == ESP_OK);
+    assert(stored_score == MJ_SCORE_INITIAL - 1000); /* 持久化不变式保持 */
+    assert(mjrt_sends == sends_before + 1);          /* 恰好一帧 ADJUST 广播 */
+    assert(mjrt_last_was_adjust);
+    assert(mjrt_last_sent_adjust.delta == -1000);
+    assert(mjrt_last_sent_adjust.score == MJ_SCORE_INITIAL - 1000); /* 调整后新分 */
+    assert(mjrt_last_sent_adjust.tid != 0);
+    assert(strcmp(mjrt_last_sent_adjust.name, s_name) == 0);
+    {
+        uint16_t first_tid = mjrt_last_sent_adjust.tid;
+        mjrt_key(BSP_BTN_UP);                        /* 焦点 → +1000 */
+        sends_before = mjrt_sends;
+        mjrt_key(BSP_BTN_OK);                        /* 执行 +1000 */
+        assert(s_score == MJ_SCORE_INITIAL);
+        assert(mjrt_sends == sends_before + 1);
+        assert(mjrt_last_was_adjust && mjrt_last_sent_adjust.delta == 1000);
+        assert(mjrt_last_sent_adjust.score == MJ_SCORE_INITIAL);
+        assert(mjrt_last_sent_adjust.tid != first_tid); /* 每次确认换新 tid */
+    }
+    mjrt_shutdown();
+    /* 传输层停止:发送 ADJUST 返回错误且无帧出去(页面层据此静默跳过) */
+    {
+        mj_adjust_t a = { .tid = 1, .delta = -1, .score = 2, .name = "X" };
+        mjrt_last_was_adjust = false;                /* 清捕获,验证无新帧 */
+        assert(mj_transfer_send_adjust(&a) == ESP_ERR_INVALID_STATE);
+        assert(mjrt_sends == sends_before + 1);
+        assert(!mjrt_last_was_adjust);               /* 无任何帧出去 */
+    }
+
+    /* ── 12) R-ADJ3:收 ADJUST → 模态提醒弹窗(不门控 RSSI/不改分/去重/任意键关) ── */
+    nvs_stub_reset();
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL);
+    {
+        char buf[48];
+        /* 弹窗文案纯函数:± 号显式 */
+        adjust_delta_text(-1000, buf, sizeof(buf));
+        assert(strcmp(buf, "对方调整-1000分") == 0);
+        adjust_delta_text(1000, buf, sizeof(buf));
+        assert(strcmp(buf, "对方调整+1000分") == 0);
+        adjust_score_text(29000, buf, sizeof(buf));
+        assert(strcmp(buf, "当前分数29000分") == 0);
+    }
+    {
+        mj_frame_t offer_late = {
+            .type = MJ_FRAME_OFFER, .tid = 0x3333, .amount = 500, .name = "PEER",
+        };
+        mj_adjust_t a = { .tid = 0x5A5A, .delta = -1000, .score = 29000 };
+        strcpy(a.name, "MJ-1A2B");
+
+        mjrt_inject_adjust(&a, -70);                 /* -70 远距:提醒无 RSSI 门控 */
+        assert(s_ui.popup);                          /* 弹窗可见 */
+        assert(s_adj_popup.tid == 0x5A5A && s_adj_popup.delta == -1000);
+        assert(strcmp(s_adj_popup.name, "MJ-1A2B") == 0);
+        assert(s_score == MJ_SCORE_INITIAL);         /* 提醒不改本机分数 */
+        assert(strcmp(test_status, "当前分数29000分") == 0); /* 末次上屏文本=分数行 */
+
+        /* 弹窗期间 OFFER 全弃(既有 :1218 语义对提醒弹窗同样生效) */
+        for (int i = 0; i < MJ_GATE_STREAK_N; i++) mjrt_inject(&offer_late, -13);
+        assert(s_score == MJ_SCORE_INITIAL && !s_t_commit);
+
+        mjrt_key(BSP_BTN_UP);                        /* 任意键(UP)关闭 */
+        assert(!s_ui.popup);
+        mjrt_inject_adjust(&a, -70);                 /* 同 tid 二次:去重不再弹 */
+        assert(!s_ui.popup);
+
+        mj_adjust_t b = { .tid = 0x5A5B, .delta = 100, .score = 31000 };
+        strcpy(b.name, "MJ-1A2B");
+        mjrt_inject_adjust(&b, -20);                 /* 新 tid 再弹 */
+        assert(s_ui.popup);
+        mjrt_key(BSP_BTN_DOWN);                      /* 任意键(DOWN)关闭 */
+        assert(!s_ui.popup);
+
+        /* 弹窗关闭后重发的 OFFER 照常受理(既有门控语义不受影响) */
+        for (int i = 0; i < MJ_GATE_STREAK_N; i++) mjrt_inject(&offer_late, -13);
+        assert(s_score == MJ_SCORE_INITIAL + 500);
+        assert(s_t_commit);
+    }
     mjrt_shutdown();
 
     puts("mahjong page runtime tests: PASS");

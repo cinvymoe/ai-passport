@@ -206,6 +206,7 @@ static struct {
 /* 弹窗业务数据(页面任务私有) */
 static uint32_t s_popup_tid;
 static int32_t s_popup_amount;
+static mj_adjust_t s_adj_popup;       /* ADJUST 提醒弹窗数据(T3;页面任务私有) */
 /* 持续性门控:同一 tid 连续达标帧计数(用户标定:阈值-15 + 连续 5 帧 ≈ 贴住 1 秒) */
 static uint32_t s_gate_streak_tid;
 static uint8_t s_gate_streak;
@@ -875,6 +876,42 @@ static void popup_close(void)
     }
 }
 
+/* ADJUST 提醒文案(纯函数,宿主可测):± 号显式(spec R-ADJ3) */
+static void adjust_delta_text(int32_t delta, char *buf, size_t cap)
+{
+    snprintf(buf, cap, MJT_ADJUST_NOTIFY "%+ld%s", (long)delta, MJT_SCORE_UNIT);
+}
+
+static void adjust_score_text(int32_t score, char *buf, size_t cap)
+{
+    snprintf(buf, cap, MJT_CUR_SCORE "%ld%s", (long)score, MJT_SCORE_UNIT);
+}
+
+/* ADJUST 提醒弹窗(R-ADJ3):模态遮罩 + 昵称/对方调整±X分/当前分数Y。
+ * 纯提醒:不改本机分数、无焦点迁移;任意键由 handle_key 统一关闭。持锁调用。 */
+static void popup_adjust_show(const mj_adjust_t *a)
+{
+    char buf[48];
+
+    popup_close(); /* 防御:同一时刻至多一个弹窗 */
+
+    lv_obj_t *mask = lv_obj_create(s_scr);
+    lv_obj_align(mask, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(mask, MJ_SCREEN_W, MJ_SCREEN_H);
+    lv_obj_set_style_bg_color(mask, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(mask, MJ_OPA_MASK, 0);
+    lv_obj_set_style_border_width(mask, 0, 0);
+    lv_obj_set_style_radius(mask, 0, 0);
+    s_ui.popup = mask;
+
+    lv_obj_t *card = card_new(mask, MJ_MARGIN, 96, 216, 128, false, false);
+    label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 16, false);
+    adjust_delta_text(a->delta, buf, sizeof(buf));
+    label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 48, false);
+    adjust_score_text(a->score, buf, sizeof(buf));
+    label_new(card, buf, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 80, false);
+}
+
 static void popup_accept(void)
 {
     s_score += s_popup_amount;
@@ -951,6 +988,19 @@ static void adjust_key(bsp_btn_t btn)
             int32_t delta = k_deltas[s_focus_idx - 1];
             s_score += delta; /* 允许负分 */
             save_or_log();    /* NVS 写在锁外 */
+
+            /* R-ADJ2:确认调整后广播提醒(新随机 tid + 本次 delta + 调整后新分
+             * + 本机昵称)。非阻塞:esp_now_send 仅入队;传输层停着(如已 stop)
+             * 返回错误被忽略,本地调整与持久化照常生效。 */
+            mj_adjust_t adj;
+            memset(&adj, 0, sizeof(adj));
+            adj.tid = (uint16_t)(esp_random() & 0xFFFFu);
+            adj.delta = delta;
+            adj.score = s_score;
+            strncpy(adj.name, s_name, MJ_NAME_MAX);
+            adj.name[MJ_NAME_MAX] = '\0';
+            (void)mj_transfer_send_adjust(&adj);
+
             if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
                 ui_refresh_score();
                 if (s_ui.adj_score) { /* 闪 400ms 后由 lv_timer 复原金色 */
@@ -1160,6 +1210,16 @@ static void go_home(void)
 
 static void handle_key(bsp_btn_t btn)
 {
+    /* ADJUST 提醒弹窗(R-ADJ3):模态,UP/DOWN/OK 任意键关闭;弹窗期间
+     * 按键被吃掉,不进入页面状态机(不迁移焦点、不触发页面动作)。 */
+    if (s_ui.popup) {
+        if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+            popup_close();
+            bsp_lvgl_unlock();
+        }
+        return;
+    }
+
     switch (s_state) {
     case PG_HOME:
         if (btn == BSP_BTN_UP) ui_focus_move(-1, s_focus_cnt);
@@ -1201,9 +1261,26 @@ static void handle_key(bsp_btn_t btn)
     }
 }
 
+/* ADJUST 提醒(R-ADJ3):纯提醒。tid 去重同 OFFER 规则(共用同一 8 槽环);
+ * 不做 RSSI 门控、不改本机分数;新 tid 弹模态弹窗,任意键关闭。 */
+static void handle_adjust_notify(const mj_adjust_t *a)
+{
+    if (!mj_dedup_push(a->tid)) return; /* 重复提醒:静默丢弃 */
+
+    s_adj_popup = *a; /* 拷入页面任务私有数据,渲染持锁读 */
+    if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
+        popup_adjust_show(&s_adj_popup);
+        bsp_lvgl_unlock();
+    }
+}
+
 static void handle_frame(const mj_transfer_event_t *ev)
 {
-    const mj_frame_t *f = &ev->frame;
+    if (ev->kind == MJ_XFER_ADJUST) {
+        handle_adjust_notify(&ev->u.adjust);
+        return;
+    }
+    const mj_frame_t *f = &ev->u.frame;
 
     if (f->type == MJ_FRAME_COMMITTED) {
         if (s_state == PG_SENDING && s_send_phase == SEND_WAIT &&
