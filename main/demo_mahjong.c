@@ -1206,8 +1206,10 @@ static void handle_frame(const mj_transfer_event_t *ev)
     /* OFFER:任意页面状态可收。弹窗期间不受理且不消耗去重槽:
      * 发送端 200ms 重发 OFFER,弹窗关闭后重发仍可正常弹出。 */
     if (s_ui.popup) return;
-    if (!mj_dedup_push(f->tid)) return;
+    /* RSSI 判定必须先于去重:弱信号帧按 R2 静默忽略、不烧 tid 槽,
+     * 否则该 tid 在发送方 10s 重发窗内即使用户靠近也永不弹窗。 */
     if (!mj_rssi_close_enough(ev->rssi_dbm)) return;
+    if (!mj_dedup_push(f->tid)) return;
 
     s_popup_tid = f->tid;
     s_popup_amount = f->amount;
@@ -1318,7 +1320,6 @@ static void mj_page_task(void *arg)
             if (s_state == PG_SENDING && s_send_phase == SEND_SUCCESS) go_home();
             break;
         case MJ_EV_REFRESH: {
-            sanitize_name();
             if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
                 ui_refresh_score();
                 if (s_ui.home_name) lv_label_set_text(s_ui.home_name, s_name);
@@ -1394,6 +1395,7 @@ esp_err_t demo_mahjong_start(void)
     esp_err_t err = demo_radio_nvs_prepare();
     if (err == ESP_OK) err = demo_radio_network_prepare();
     if (err == ESP_OK) err = mj_store_load(&s_score, s_name, sizeof(s_name));
+    if (err == ESP_OK) sanitize_name(); /* 先规整再上屏,避免首入页显示翻转 */
     if (err == ESP_OK) {
         mj_page_event_t e;
         memset(&e, 0, sizeof(e));
@@ -1429,10 +1431,6 @@ esp_err_t demo_mahjong_stop(void)
         vTaskDelete(s_page_task);
         s_page_task = NULL;
     }
-    if (s_queue) {
-        vQueueDelete(s_queue);
-        s_queue = NULL;
-    }
     if (s_page_stopped) {
         vSemaphoreDelete(s_page_stopped);
         s_page_stopped = NULL;
@@ -1447,11 +1445,20 @@ esp_err_t demo_mahjong_stop(void)
         bsp_lvgl_unlock();
     }
 
-    /* 3) 传输停止(内部有握手,不持 LVGL 锁) */
+    /* 3) 传输停止(内部有握手,不持 LVGL 锁)。必须先于队列删除:
+     * T4 worker 回调是队列的生产者,其静默前删队列会有 use-after-free;
+     * 超时重试期间队列保持存活,重发事件仍安全入队。 */
     if (s_transfer_started) {
         esp_err_t err = mj_transfer_stop();
         if (err != ESP_OK) return err; /* ESP_ERR_TIMEOUT 可重试 */
         s_transfer_started = false;
+    }
+
+    /* 4) 最后删除事件队列:key 生产者与本函数同为 input 任务天然互斥,
+     * transfer 生产者已在步骤 3 应答退出,此后删除无竞态。 */
+    if (s_queue) {
+        vQueueDelete(s_queue);
+        s_queue = NULL;
     }
     return ESP_OK;
 }

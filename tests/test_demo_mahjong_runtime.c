@@ -306,6 +306,41 @@ int main(void)
     assert(s_offer_frame.amount == 8000);            /* 档位查表:子荣和满贯 */
     mjrt_shutdown();
 
+    /* ── 10) R5/R6 页面级证据:ADJUST -1000 持久化;SETTINGS 重置确认回 30000 ── */
+    nvs_stub_reset();
+    mjrt_boot();
+    assert(s_score == MJ_SCORE_INITIAL);
+    mjrt_key(BSP_BTN_DOWN);                          /* HOME 焦点 → 调整 */
+    assert(s_focus_idx == 1);
+    mjrt_key(BSP_BTN_OK);                            /* → ADJUST,默认焦点 +1000 */
+    assert(s_state == PG_ADJUST && s_focus_idx == 1);
+    mjrt_key(BSP_BTN_DOWN);                          /* 焦点 → -1000 */
+    assert(s_focus_idx == 2);
+    mjrt_key(BSP_BTN_OK);                            /* 执行 -1000(允许负分前先验证正值路径) */
+    assert(s_score == MJ_SCORE_INITIAL - 1000);
+    assert(mj_store_load(&stored_score, stored_name,
+                         sizeof(stored_name)) == ESP_OK);
+    assert(stored_score == MJ_SCORE_INITIAL - 1000); /* R5:调整即持久化 */
+    mjrt_key(BSP_BTN_UP); mjrt_key(BSP_BTN_UP);      /* 焦点 → 返回键 */
+    assert(s_focus_idx == 0);
+    mjrt_key(BSP_BTN_OK);                            /* → HOME */
+    assert(s_state == PG_HOME && s_focus_idx == 0);
+    mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN);  /* 焦点 → 设置 */
+    assert(s_focus_idx == 2);
+    mjrt_key(BSP_BTN_OK);                            /* → SETTINGS */
+    assert(s_state == PG_SETTINGS && s_focus_idx == 1);
+    mjrt_key(BSP_BTN_DOWN);                          /* 焦点 → 重置行 */
+    assert(s_focus_idx == 2);
+    mjrt_key(BSP_BTN_OK);                            /* 进入二次确认(红闪) */
+    assert(s_reset_confirm && s_t_blink);
+    mjrt_key(BSP_BTN_OK);                            /* 再 OK = 执行重置 */
+    assert(!s_reset_confirm && !s_t_blink);
+    assert(s_score == MJ_SCORE_INITIAL);
+    assert(mj_store_load(&stored_score, stored_name,
+                         sizeof(stored_name)) == ESP_OK);
+    assert(stored_score == MJ_SCORE_INITIAL);        /* R6:重置确认持久化 */
+    mjrt_shutdown();
+
     puts("mahjong page runtime tests: PASS");
     return 0;
 }

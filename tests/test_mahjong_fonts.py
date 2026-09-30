@@ -57,9 +57,12 @@ def font_coverage(source: str) -> set[int]:
 
 
 class MahjongFontCoverage(unittest.TestCase):
-    def test_non_ascii_codepoints_covered_by_font_20(self):
+    def test_required_codepoints_covered_by_font_20(self):
+        """页面必需集 = MJT_* 文案码点 + ASCII 可打印区 0x20-0x7E
+        (页面用 ASCII 装饰符 <>+/ 与运行时数字/昵称,均为 app_font_20 渲染)。"""
         text = text_codepoints(read(TEXT_HEADER))
-        missing = sorted(cp for cp in text if cp > 0x7F and cp not in font_coverage(read(FONT_20)))
+        required = text | set(range(0x20, 0x7F))
+        missing = sorted(cp for cp in required if cp not in font_coverage(read(FONT_20)))
         self.assertEqual(
             missing, [], f"app_font_20 missing codepoints: "
             + ", ".join(f"0x{cp:04X}" for cp in missing)
