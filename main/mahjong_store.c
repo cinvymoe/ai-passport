@@ -51,7 +51,6 @@ static esp_err_t mj_store_write_defaults(nvs_handle_t handle, char *name,
     if (err == ESP_OK) err = nvs_commit(handle);
     if (err != ESP_OK) return err;
 
-    *name = '\0';
     memcpy(name, default_name, needed);
     return ESP_OK;
 }

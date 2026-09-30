@@ -5,7 +5,7 @@
 #include "mahjong_store.h"
 #include "nvs.h"
 
-// nvs 桩默认 MAC 末两字节 0xAB 0xCD → 首启默认名 "MJ-ABCD"
+// 注入 MAC 末两字节 0xAB 0xCD(nvs_stub_set_mac,见下)后首启默认名应为 "MJ-ABCD"
 static const char *DEFAULT_NAME = "MJ-ABCD";
 
 int main(void)

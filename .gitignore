@@ -11,3 +11,6 @@ managed_components/
 /.agents/skills/passport-build
 /.agents/skills/passport-device-test
 /.agents/skills/passport-debug
+
+# spec-superflow workflow state (change artifacts, worktrees); not maintained docs
+/changes/

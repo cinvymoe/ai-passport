@@ -10,8 +10,8 @@ FONT_SRC="${FONT_SRC:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}"
 
 SC_OTF=""
 if [[ "$FONT_SRC" == *.ttc ]]; then
-    SC_OTF="$(mktemp -u /tmp/opencode/notosanssc-XXXXXX.otf)"
     mkdir -p /tmp/opencode
+    SC_OTF="$(mktemp /tmp/opencode/notosanssc-XXXXXX.otf)"
     python3 - "$FONT_SRC" "$SC_OTF" <<'EOF'
 import sys
 from fontTools.ttLib import TTFont
