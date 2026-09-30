@@ -16,6 +16,10 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include <string.h>
 
+// demo.h 不再携带本页声明(T1 后本页已退出固件构建);宿主 runtime 测试
+// 仍直接编译本文件,demo_ble_start 内部的前向调用在此自行声明。
+esp_err_t demo_ble_stop(void);
+
 static const char *TAG = "demo_ble";
 static const char *DEVICE_NAME = "FoloPassport";
 
