@@ -59,7 +59,7 @@ int main(void)
     char msg[64];
     snprintf(msg, sizeof(msg), "APP_POWER_IDLE_TIMEOUT_MS expect=10000 got=%lu",
              (unsigned long)APP_POWER_IDLE_TIMEOUT_MS);
-    check(APP_POWER_IDLE_TIMEOUT_MS == 10000u, msg);
+    check(APP_POWER_IDLE_TIMEOUT_MS == 30000u, msg);
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) {

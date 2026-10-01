@@ -3,8 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// 用户给定固定 10 s(设计 D7,编译期常量)
-#define APP_POWER_IDLE_TIMEOUT_MS 10000u
+// 用户给定固定 30 s(设计 D7,编译期常量)
+#define APP_POWER_IDLE_TIMEOUT_MS 30000u
 
 // 纯判定(实现于 app_power_idle.c,主机测试直接编译):
 // 空闲满超时、无豁免、无按键按住三者同时成立才允许入睡。
