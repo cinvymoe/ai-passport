@@ -27,14 +27,17 @@ static bool mjwc_password_wellformed(const char *pw)
 
 int main(void)
 {
-    /* ── 昵称校验:与 mahjong_store.c [A-Z0-9]{1,8} 同源 ── */
+    /* ── 昵称校验:与 mahjong_store.c [A-Za-z0-9]{1,8} 同源(向量一致) ── */
     assert(mj_webconf_nickname_valid("LUCKY7"));
+    assert(mj_webconf_nickname_valid("Cinvy"));    // 大小写混合(R3 放宽)
+    assert(mj_webconf_nickname_valid("abc123"));   // 小写 + 数字
     assert(mj_webconf_nickname_valid("A"));        // 1 字符下界
     assert(mj_webconf_nickname_valid("12345678")); // 8 字符上界
-    assert(!mj_webconf_nickname_valid("lucky!"));  // 小写 + 非法字符
-    assert(!mj_webconf_nickname_valid(""));        // 空
     assert(!mj_webconf_nickname_valid("123456789")); // 9 字符
-    assert(!mj_webconf_nickname_valid("AB-1"));    // 默认名之外的非法字符
+    assert(!mj_webconf_nickname_valid("Cinvy 1"));   // 空格
+    assert(!mj_webconf_nickname_valid(""));        // 空
+    assert(!mj_webconf_nickname_valid("AB-1"));    // 连字符
+    assert(!mj_webconf_nickname_valid("AB!1"));    // 符号
     assert(!mj_webconf_nickname_valid(NULL));
 
     /* ── 会话外状态:无密码、QR 载荷为空、安全 no-op ── */

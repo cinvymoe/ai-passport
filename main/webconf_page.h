@@ -3,7 +3,7 @@
  * 以 C 字符串宏(而非 EMBED_FILES)内嵌:页面与占位符集中在单一头文件,
  * 不新增构建文件。纯 ASCII、无外部 CSS/JS/图片,适配 iOS CNA 迷你 WebView;
  * 唯一动态内容是模板中的 __NICK__ 占位符,mahjong_webconf.c 在 GET /
- * 时以当前昵称替换(昵称字符集 [A-Z0-9-],无需 HTML 转义)。
+ * 时以当前昵称替换(昵称字符集 [A-Za-z0-9],无需 HTML 转义)。
  */
 #pragma once
 
@@ -21,7 +21,7 @@
     "h1{font-size:20px;margin:0 0 8px}"                            \
     "p{font-size:14px;color:#555;margin:8px 0}"                    \
     "input[type=text]{width:100%;box-sizing:border-box;font-size:22px;" \
-    "text-transform:uppercase;padding:12px;margin-top:12px;"       \
+    "padding:12px;margin-top:12px;"                                \
     "border:1px solid #bbb;border-radius:10px}"                    \
     "button{width:100%;margin-top:14px;font-size:18px;padding:14px;" \
     "background:#2f6fdb;color:#fff;border:0;border-radius:10px}"   \
@@ -30,11 +30,12 @@
     "<h1>Mahjong Score - Nickname</h1>"                            \
     "<p>Current nickname: <b>" WEBCONF_PAGE_NICK_TOKEN "</b></p>"  \
     "<form method=\"POST\" action=\"/save\">"                      \
-    "<input type=\"text\" name=\"name\" maxlength=\"8\" placeholder=\"LUCKY7\"" \
-    " autocapitalize=\"characters\" autocomplete=\"off\" required>" \
+    "<input type=\"text\" name=\"name\" maxlength=\"8\"" \
+    " pattern=\"[A-Za-z0-9]{1,8}\" placeholder=\"Cinvy123\"" \
+    " autocomplete=\"off\" required>" \
     "<button type=\"submit\">Save nickname</button>"               \
     "</form>"                                                      \
-    "<p class=\"rule\">1-8 characters, A-Z and 0-9 only.</p>"      \
+    "<p class=\"rule\">1-8 characters, A-Z a-z 0-9 only.</p>"      \
     "</body></html>"
 
 /* POST /save 成功页(snprintf 格式串,含一个 %s = 新昵称)。 */
@@ -59,7 +60,7 @@
     "text-align:center;padding:48px 24px}h1{color:#b00020;font-size:22px}" \
     "p{font-size:15px}a{font-size:16px;color:#2f6fdb}</style></head><body>" \
     "<h1>Invalid nickname</h1>"                                    \
-    "<p>Use 1-8 characters: A-Z and 0-9 only.</p>"                 \
+    "<p>Use 1-8 characters: A-Z a-z 0-9 only.</p>"                 \
     "<p><a href=\"/\">Back</a></p></body></html>"
 
 /* POST /save 持久化失败(未注册 save 钩子或钩子失败)。 */

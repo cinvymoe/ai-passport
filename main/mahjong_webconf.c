@@ -95,7 +95,8 @@ bool mj_webconf_nickname_valid(const char *name)
     if (len < 1 || len > 8) return false;
     for (size_t i = 0; i < len; ++i) {
         char c = name[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9'))) return false;
     }
     return true;
 }

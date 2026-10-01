@@ -62,17 +62,26 @@ int main(void)
     assert(score == 1);
     assert(strcmp(name, "ABCDEFGH") == 0);
 
+    // 用例 2b:大小写混合昵称(R3 放宽:[A-Za-z0-9]{1,8},保存路径真实落 NVS)
+    assert(mj_store_save(2, "Cinvy") == ESP_OK);
+    assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
+    assert(score == 2);
+    assert(strcmp(name, "Cinvy") == 0);
+    assert(mj_store_save(3, "abc123") == ESP_OK); // 小写 + 数字
+    assert(mj_store_save(4, "A") == ESP_OK);      // 1 字符下界
+
     // 用例 3:非法输入 → ESP_ERR_INVALID_ARG
-    assert(mj_store_save(1, "ABCDEFGH9") == ESP_ERR_INVALID_ARG); // 9 字符
-    assert(mj_store_save(1, "abc") == ESP_ERR_INVALID_ARG);       // 小写
+    assert(mj_store_save(1, "123456789") == ESP_ERR_INVALID_ARG); // 9 字符
+    assert(mj_store_save(1, "Cinvy 1") == ESP_ERR_INVALID_ARG);   // 空格
     assert(mj_store_save(1, "") == ESP_ERR_INVALID_ARG);          // 空串
     assert(mj_store_save(1, NULL) == ESP_ERR_INVALID_ARG);        // NULL
-    assert(mj_store_save(1, "AB-1") == ESP_ERR_INVALID_ARG);      // 非法字符
+    assert(mj_store_save(1, "AB-1") == ESP_ERR_INVALID_ARG);      // 连字符
+    assert(mj_store_save(1, "AB!1") == ESP_ERR_INVALID_ARG);      // 符号
 
-    // 非法 save 不得破坏已存数据
+    // 非法 save 不得破坏已存数据(最后一次合法保存为 4/"A")
     assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
-    assert(score == 1);
-    assert(strcmp(name, "ABCDEFGH") == 0);
+    assert(score == 4);
+    assert(strcmp(name, "A") == 0);
 
     // 参数守卫
     assert(mj_store_load(NULL, name, sizeof(name)) == ESP_ERR_INVALID_ARG);

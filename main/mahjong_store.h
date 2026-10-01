@@ -7,7 +7,7 @@
 
 #define MJ_SCORE_INITIAL 30000
 
-// 昵称在 NVS 中的最大字符数(A-Z 0-9,不含 NUL)。
+// 昵称在 NVS 中的最大字符数(A-Z a-z 0-9,不含 NUL)。
 #define MJ_NAME_STORE_MAX 8
 
 // 读取记分与昵称;namespace "mahjong",键 "score"(i32)/"name"(str)。
@@ -17,5 +17,5 @@
 // 不足时返回 ESP_ERR_INVALID_ARG。
 esp_err_t mj_store_load(int32_t *score, char *name, size_t name_cap);
 
-// 保存记分与昵称;name 长度 1..MJ_NAME_STORE_MAX,仅 A-Z 0-9。
+// 保存记分与昵称;name 长度 1..MJ_NAME_STORE_MAX,仅 A-Z a-z 0-9。
 esp_err_t mj_store_save(int32_t score, const char *name);

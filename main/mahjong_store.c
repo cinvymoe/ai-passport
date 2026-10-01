@@ -20,7 +20,8 @@ static bool mj_store_name_valid(const char *name)
     if (len < 1 || len > MJ_NAME_STORE_MAX) return false;
     for (size_t i = 0; i < len; ++i) {
         char c = name[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9'))) return false;
     }
     return true;
 }
