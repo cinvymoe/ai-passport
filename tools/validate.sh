@@ -116,6 +116,10 @@ run_static_checks() {
         -o "${test_dir}/test_mahjong_score"
     "${test_dir}/test_mahjong_score"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_app_power.c main/app_power_idle.c \
+        -o "${test_dir}/test_app_power"
+    "${test_dir}/test_app_power"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
         tests/test_mahjong_proto.c main/mahjong_proto.c \
         -o "${test_dir}/test_mahjong_proto"
     "${test_dir}/test_mahjong_proto"
