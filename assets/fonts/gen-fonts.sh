@@ -2,6 +2,8 @@
 # 生成麻将记分页面的按需子集字体(OFL 许可,Noto Sans CJK / 思源黑体同源)。
 # 用法: FONT_SRC=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ./gen-fonts.sh
 # 依赖: bun(bunx lv_font_conv@1.5.3)、python3、fonttools(ttc 抽脸用)。
+# 同步目标: 新增/变更字体资产时须同步更新 assets/README.md 与
+#           assets/fonts/mahjong-font-inventory.txt(清单文档)。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 

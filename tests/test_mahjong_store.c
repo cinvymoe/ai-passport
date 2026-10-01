@@ -91,6 +91,11 @@ int main(void)
     assert(mj_store_save(1, "\xed\xa0\x80") == ESP_ERR_INVALID_ARG); // 代理区 U+D800
     assert(mj_store_save(1, "\xc0\xaf") == ESP_ERR_INVALID_ARG);   // 超长编码 '/'
     assert(mj_store_save(1, "\xef\xbc\xa1") == ESP_ERR_INVALID_ARG); // 全角 Ａ FF21 越界
+    assert(mj_store_save(1, "\xe0\x80\x80") == ESP_ERR_INVALID_ARG);   // E0 后 80..9F 超长
+    assert(mj_store_save(1, "\xf0\x80\x80\x80") == ESP_ERR_INVALID_ARG); // F0 后 80..8F 超长
+    assert(mj_store_save(1, "\xf4\x90\x80\x80") == ESP_ERR_INVALID_ARG); // > U+10FFFF
+    assert(mj_store_save(1, "\xf5\x80\x80\x80") == ESP_ERR_INVALID_ARG); // F5-F7 非法头
+    assert(mj_store_save(1, "A\x80" "B") == ESP_ERR_INVALID_ARG);      // 孤立续字节
     assert(mj_store_save(1, "Cinvy 1") == ESP_ERR_INVALID_ARG);    // 空格
     assert(mj_store_save(1, "") == ESP_ERR_INVALID_ARG);           // 空串
     assert(mj_store_save(1, NULL) == ESP_ERR_INVALID_ARG);         // NULL

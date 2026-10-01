@@ -101,7 +101,9 @@ bool mj_webconf_nickname_valid(const char *name)
         for (size_t i = 0; i < len;) {
             uint32_t cp;
             size_t adv;
-            (void)mj_utf8_decode(name + i, len - i, &cp, &adv);
+            /* 自防御:层①已保证良构,解码不应失败;显式拒绝而非忽略返回值,
+             * 不依赖该不变式(消除假想 UB)。 */
+            if (!mj_utf8_decode(name + i, len - i, &cp, &adv)) return false;
             if (!s_cp_pred(cp)) return false;
             i += adv;
         }

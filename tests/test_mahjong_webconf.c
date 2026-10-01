@@ -47,6 +47,11 @@ int main(void)
     assert(!mj_webconf_nickname_valid("\xed\xa0\x80"));      // 代理区 U+D800
     assert(!mj_webconf_nickname_valid("\xc0\xaf"));          // 超长编码
     assert(!mj_webconf_nickname_valid("\xef\xbc\xa1"));      // 全角 Ａ 越界
+    assert(!mj_webconf_nickname_valid("\xe0\x80\x80"));      // E0 后 80..9F 超长
+    assert(!mj_webconf_nickname_valid("\xf0\x80\x80\x80"));  // F0 后 80..8F 超长
+    assert(!mj_webconf_nickname_valid("\xf4\x90\x80\x80"));  // > U+10FFFF
+    assert(!mj_webconf_nickname_valid("\xf5\x80\x80\x80"));  // F5-F7 非法头
+    assert(!mj_webconf_nickname_valid("A\x80" "B"));         // 孤立续字节
     assert(!mj_webconf_nickname_valid("1234567890123456"));  // 16B ASCII > 15
     assert(!mj_webconf_nickname_valid("Cinvy 1"));   // 空格
     assert(!mj_webconf_nickname_valid(""));        // 空
