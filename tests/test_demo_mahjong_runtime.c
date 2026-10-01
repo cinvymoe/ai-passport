@@ -8,7 +8,11 @@
 // T4(W2)增补:R3 焦点迁移 / R2 电量指示断言需要可观察的对象态、重绘调用、
 // 文字色与可区分的对象句柄。mj_page_stubs.h 内相关函数为弱定义——经宏改名
 // 后由本文件强定义接管全部调用点(单 TU,改名后的弱定义随 --gc-sections 消除)。
+/* lv_label_set_text 在 demo_runtime.c 内为强定义;经宏改名后由本文件强定义接管
+ * (单 TU,原名定义随 --gc-sections 消除),以记录"每对象文本"支撑 R6/R7/R8 文案断言。 */
+#define lv_label_set_text mjrt_dr_lv_label_set_text
 #include "demo_stubs/demo_runtime.c"
+#undef lv_label_set_text
 
 #define lv_obj_create               mjrt_shadow_lv_obj_create
 #define lv_label_create             mjrt_shadow_lv_label_create
@@ -29,6 +33,7 @@ void lv_obj_add_state(lv_obj_t *object, int state);
 void lv_obj_remove_state(lv_obj_t *object, int state);
 void lv_obj_set_style_text_color(lv_obj_t *object, uint32_t color, int selector);
 void lv_obj_invalidate(lv_obj_t *object); /* 宿主桩未覆盖的 LVGL API,T4 起页面使用 */
+void lv_label_set_text(lv_obj_t *object, const char *text); /* T2:每对象文本记录 */
 int bsp_battery_soc(void);                /* R2:宿主无电量计,返回值由用例注入 */
 
 #include "../main/mahjong_score.c"
@@ -95,6 +100,29 @@ static bool mjrt_focused(const lv_obj_t *o)
 static unsigned mjrt_inval_of(const lv_obj_t *o)
 {
     return mjrt_obj_inval[mjrt_obj_idx(o)];
+}
+
+/* T2:每对象文本记录(替代 demo_runtime 的全局 test_status 单槽;
+ * test_status 语义保持——仍写"最后一次"文本,既有用例不受影响)。 */
+static char mjrt_obj_text[MJRT_OBJ_POOL][40];
+static unsigned mjrt_text_seq[MJRT_OBJ_POOL];
+static unsigned mjrt_text_clock;
+
+void lv_label_set_text(lv_obj_t *object, const char *text)
+{
+    snprintf(test_status, sizeof(test_status), "%s", text);
+    unsigned idx = mjrt_obj_idx(object);
+    snprintf(mjrt_obj_text[idx], sizeof(mjrt_obj_text[idx]), "%s", text ? text : "");
+    mjrt_text_seq[idx] = ++mjrt_text_clock;
+}
+
+/* 自 marker 之后是否有对象被写入 text(建页期文案断言;对象池不回收,须按时序过滤) */
+static bool mjrt_text_seen_since(const char *text, unsigned marker)
+{
+    for (unsigned i = 0; i < mjrt_obj_n; i++) {
+        if (mjrt_text_seq[i] > marker && strcmp(mjrt_obj_text[i], text) == 0) return true;
+    }
+    return false;
 }
 
 /* ───────────── esp_wifi 桩实现(存活断言,仿 wifi runtime 测试) ───────────── */
@@ -365,13 +393,45 @@ int main(void)
     assert(MJ_PAY_Y + MJ_PAY_H <= MJ_SEND_BTN_Y);          /* 应付条不压发送按钮 */
     assert(MJ_SEND_BTN_Y + MJ_SEND_BTN_H <= MJ_SCREEN_H);  /* 发送按钮底边 ≤320 */
 
+    /* ── 0b) R6 文本完整性:最长标题/值像素上界 ≤ 列宽(app_font_20 实测标定的
+     *        常量界);返回 chip/重置行文案不溢出;列宽之和 ≤ 卡宽 ── */
+    assert(MJ_COMP_TITLE_W + MJ_COMP_VALUE_W + 2 * MJ_COMP_PAD_X <= 216);
+    assert(mj_text_width_px(MJT_RON "/" MJT_TSUMO) == 88);   /* 最长标题:4 CJK + '/' */
+    assert(mj_text_width_px(MJT_OPP_PARENT) == 40);          /* 对方 */
+    assert(mj_text_width_px(MJT_ME_PARENT) == 40);           /* 我方 */
+    assert(mj_text_width_px(MJT_HAN) <= MJ_COMP_TITLE_W);
+    assert(mj_text_width_px(MJT_FU) <= MJ_COMP_TITLE_W);
+    assert(mj_text_width_px(MJT_RON "/" MJT_TSUMO) <= MJ_COMP_TITLE_W);
+    assert(mj_text_width_px(MJT_OPP_PARENT) <= MJ_COMP_TITLE_W);
+    assert(mj_text_width_px(MJT_ME_PARENT) <= MJ_COMP_TITLE_W);
+    assert(mj_text_width_px("< " MJT_RON " >") <= MJ_COMP_VALUE_W);  /* 最长值 74px */
+    assert(mj_text_width_px("< " MJT_TSUMO " >") <= MJ_COMP_VALUE_W);
+    assert(mj_text_width_px("< 110 >") <= MJ_COMP_VALUE_W);          /* 最长数值 70px */
+    assert(mj_text_width_px("< " MJT_PARENT " >") <= MJ_COMP_VALUE_W);
+    assert(mj_text_width_px("< " MJT_CHILD " >") <= MJ_COMP_VALUE_W);
+    assert(mj_text_width_px(MJT_BACK) <= MJ_BACK_BTN_W - 2);         /* R8:返回 chip 内不溢出 */
+    assert(mj_text_width_px(MJT_RESET_TO) == 100);                   /* R5:重置30000 上界 */
+    assert(mj_text_width_px(MJT_RESET) + mj_text_width_px(MJT_RESET_TO)
+           + 2 * MJ_COMP_PAD_X + 8 <= 214);                          /* R5:重置行标题+值不溢出 */
+
     /* ── 1) 生命周期:enter/start/stop/exit 后句柄全归零;重复 start/stop 幂等 ── */
     nvs_stub_reset();
     nvs_stub_set_mac(0x24, 0x6F, 0x28, 0x7A, 0xAB, 0xCD);
     mjrt_boot();
     assert(s_score == MJ_SCORE_INITIAL);            /* 首次 load 自愈默认 30000 */
-    /* 默认名 "MJ-ABCD" 经 sanitize_name 规整('−' 不在 A-Z 0-9 集合) */
-    assert(strcmp(s_name, "MJ0ABCD") == 0);
+    /* 默认名 "MJ-ABCD" 经 sanitize_name 规整(D4:'-' 放行,连字符原样上屏) */
+    assert(strcmp(s_name, "MJ-ABCD") == 0);
+    /* 1c) D4:sanitize 保留大小写与 '-';空格/符号等非法字符仍替换为 '0' */
+    snprintf(s_name, sizeof(s_name), "%s", "Cinvy");
+    sanitize_name();
+    assert(strcmp(s_name, "Cinvy") == 0);               /* 大小写混合原样保留 */
+    snprintf(s_name, sizeof(s_name), "%s", "MJ-1A2B");
+    sanitize_name();
+    assert(strcmp(s_name, "MJ-1A2B") == 0);             /* 默认名连字符保留 */
+    snprintf(s_name, sizeof(s_name), "%s", "Ab c#9");
+    sanitize_name();
+    assert(strcmp(s_name, "Ab0c09") == 0);              /* 非法字符 → '0' */
+    snprintf(s_name, sizeof(s_name), "%s", "MJ-ABCD");  /* 恢复 NVS 一致态 */
     assert(demo_mahjong_start() == ESP_ERR_INVALID_STATE); /* 重复 start 幂等 */
 
     /* ── 1b) R3:HOME 焦点金框随 UP/DOWN 迁移,旧/新焦点同帧 lv_obj_invalidate ── */
@@ -407,6 +467,10 @@ int main(void)
     assert(mj_store_load(&stored_score, stored_name,
                          sizeof(stored_name)) == ESP_OK);
     assert(stored_score == MJ_SCORE_INITIAL + 1000); /* 已持久化 */
+    /* D4 接缝:默认名 "MJ-ABCD" 的 '-' 过不了保存校验,save_or_log 兜底
+     * 以 "MJ0ABCD" 落盘并同步屏上名(记分不丢、屏显与 NVS 一致) */
+    assert(strcmp(stored_name, "MJ0ABCD") == 0);
+    assert(strcmp(s_name, "MJ0ABCD") == 0);
     assert(s_t_commit);
     cb_commit_tick(NULL); cb_commit_tick(NULL); cb_commit_tick(NULL);
     assert(mjrt_sends == sends_before + 3);          /* 桩 send 计数 ×3 */
@@ -459,10 +523,39 @@ int main(void)
     assert(s_state == PG_COMPUTE && !s_t_battery);  /* 定时器在页面销毁前回收 */
     mjrt_shutdown();
 
-    /* ── 8) 算分集成向量 A:4番30符 子荣和 = 7700,COMPUTE→SENDING→COMMITTED 扣分 ── */
+    /* ── 8b) R6/R8:给分页左上返回 chip;焦点序列 返回→选择行→发送;
+     *        调整页返回 chip 文案/焦点行为一致(MJT_IGNORE 已删除)。
+     *        与向量 A 共节一次启动(宿主信号量池按创建计费,不加新 boot)。 ── */
     nvs_stub_reset();
     mjrt_boot();
     assert(s_score == MJ_SCORE_INITIAL);
+    unsigned m = mjrt_text_clock;
+    mjrt_key(BSP_BTN_OK);                            /* → COMPUTE */
+    assert(s_state == PG_COMPUTE);
+    assert(s_ui.comp_back);                          /* 返回 chip 存在 */
+    assert(mjrt_text_seen_since(MJT_BACK, m));       /* 给分页渲染"返回" */
+    assert(s_focus_cnt == (int)s_comp_rows + 2);     /* chip + 可见行 + 发送 */
+    assert(s_focus_objs[0] == s_ui.comp_back);       /* 焦点序列首位=返回 */
+    assert(s_focus_idx == 1);                        /* 默认焦点=首行(非 chip) */
+    assert(mjrt_focused(s_focus_objs[1]) && !mjrt_focused(s_ui.comp_back));
+    mjrt_key(BSP_BTN_UP);                            /* 首行 UP → 返回 chip */
+    assert(s_focus_idx == 0 && mjrt_focused(s_ui.comp_back));
+    assert(!mjrt_focused(s_focus_objs[1]));
+    mjrt_key(BSP_BTN_DOWN);                          /* chip DOWN → 回首行 */
+    assert(s_focus_idx == 1 && mjrt_focused(s_focus_objs[1]));
+    mjrt_key(BSP_BTN_UP); mjrt_key(BSP_BTN_OK);      /* chip OK → HOME */
+    assert(s_state == PG_HOME);
+    m = mjrt_text_clock;
+    mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_OK);    /* → ADJUST */
+    assert(s_state == PG_ADJUST);
+    assert(mjrt_text_seen_since(MJT_BACK, m));       /* 调整页渲染"返回"(非"忽略") */
+    assert(s_focus_idx == 1);                        /* 默认焦点=首个调整项 */
+    mjrt_key(BSP_BTN_UP);                            /* → 返回 chip */
+    assert(s_focus_idx == 0);
+    mjrt_key(BSP_BTN_OK);                            /* chip OK → HOME */
+    assert(s_state == PG_HOME);
+
+    /* ── 8) 算分集成向量 A:4番30符 子荣和 = 7700,COMPUTE→SENDING→COMMITTED 扣分 ── */
     mjrt_key(BSP_BTN_OK);                            /* HOME 给分 → COMPUTE */
     assert(s_state == PG_COMPUTE && s_comp_rows == 5);
     mjrt_key(BSP_BTN_OK);                            /* 番行进入调值 */
@@ -470,11 +563,11 @@ int main(void)
     mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN); mjrt_key(BSP_BTN_DOWN);
     assert(s_han == 4);
     mjrt_key(BSP_BTN_OK);                            /* 锁定 → 符行 */
-    assert(!s_value_mode && s_focus_idx == 1 && s_comp_rows == 5);
+    assert(!s_value_mode && s_focus_idx == 2 && s_comp_rows == 5);
     for (int i = 0; i < 4; i++) {                    /* 符/和了/对方/我方锁定直通 */
         mjrt_key(BSP_BTN_OK); mjrt_key(BSP_BTN_OK);
     }
-    assert(s_focus_idx == (int)s_comp_rows);         /* 焦点移交发送按钮 */
+    assert(s_focus_idx == (int)s_comp_rows + 1);     /* 焦点移交发送按钮(行 +1 为返回 chip) */
     assert(s_han == 4 && s_fu == 30 && s_win == MJ_WIN_RON);
     mjrt_key(BSP_BTN_OK);                            /* → SENDING */
     assert(s_state == PG_SENDING && s_send_phase == SEND_WAIT);
@@ -508,16 +601,71 @@ int main(void)
     for (int i = 0; i < 4; i++) mjrt_key(BSP_BTN_DOWN); /* 1 → 5 */
     assert(s_han == 5 && s_comp_rows == 4);          /* 符行整行隐藏 */
     mjrt_key(BSP_BTN_OK);                            /* 锁定 → 和了行 */
-    assert(!s_value_mode && s_focus_idx == 1);
+    assert(!s_value_mode && s_focus_idx == 2);
     for (int i = 0; i < 3; i++) {                    /* 和了/对方/我方锁定直通 */
         mjrt_key(BSP_BTN_OK); mjrt_key(BSP_BTN_OK);
     }
-    assert(s_focus_idx == (int)s_comp_rows);
+    assert(s_focus_idx == (int)s_comp_rows + 1);
     mjrt_key(BSP_BTN_OK);                            /* → SENDING */
     assert(s_state == PG_SENDING);
     assert(s_offer_frame.amount == 8000);            /* 档位查表:子荣和满贯 */
-    mjrt_shutdown();
 
+    /* ── 9c) R7:发送中任意键(UP/DOWN/OK)取消——与超时同一拆除路径回给分页;
+     *        取消后迟到 COMMITTED 忽略、本机分数不变、选择模型保留。
+     *        超时回归复用本节 SENDING 起点(宿主信号量池按创建计费,不加新 boot)。 ── */
+    {
+        int32_t score_before = s_score;
+        sends_before = mjrt_sends;
+        unsigned m = mjrt_text_clock;
+        cb_send_timeout_tick(NULL);                      /* 超时定时器到期 */
+        mjrt_pump();                                     /* 消化 MJ_EV_SEND_TIMEOUT */
+        assert(s_state == PG_SENDING && s_send_phase == SEND_TIMEOUT);
+        assert(!s_t_offer && !s_t_timeout && !s_t_breathe);
+        assert(s_score == score_before);                 /* 超时未扣分 */
+        assert(mjrt_text_seen_since(MJT_TIMEOUT, m));    /* 超时文案上屏 */
+        assert(mjrt_sends == sends_before);              /* 拆除后无补发 */
+        mjrt_key(BSP_BTN_OK);                            /* 超时页任意键 → HOME */
+        assert(s_state == PG_HOME);
+
+        static const bsp_btn_t k_cancel_keys[3] = { BSP_BTN_OK, BSP_BTN_UP, BSP_BTN_DOWN };
+        for (int round = 0; round < 3; round++) {
+            mjrt_key(BSP_BTN_OK);                        /* → COMPUTE */
+            mjrt_key(BSP_BTN_OK);                        /* 番行调值 */
+            mjrt_key(BSP_BTN_DOWN);                      /* 番 1→2(验证模型保留) */
+            mjrt_key(BSP_BTN_OK);                        /* 锁定 → 符行 */
+            for (int i = 0; i < 4; i++) {                /* 直通至发送按钮 */
+                mjrt_key(BSP_BTN_OK); mjrt_key(BSP_BTN_OK);
+            }
+            assert(s_focus_idx == (int)s_comp_rows + 1);
+            mjrt_key(BSP_BTN_OK);                        /* → SENDING */
+            assert(s_state == PG_SENDING && s_send_phase == SEND_WAIT);
+            assert(s_t_offer && s_t_timeout && s_t_breathe);
+            uint32_t tid = s_offer_frame.tid;
+            int32_t amount = s_offer_frame.amount;
+            score_before = s_score;
+
+            mjrt_key(k_cancel_keys[round]);              /* 任意键取消 */
+            assert(s_state == PG_COMPUTE);               /* 回给分页 */
+            assert(!s_t_offer && !s_t_timeout && !s_t_breathe); /* 超时同一拆除 */
+            assert(s_score == score_before);             /* 本机分数不变 */
+            assert(s_han == 2);                          /* 选择模型保留 */
+            assert(mj_store_load(&stored_score, stored_name,
+                                 sizeof(stored_name)) == ESP_OK);
+            assert(stored_score == score_before);        /* NVS 不变式保持 */
+
+            /* 取消后迟到的 COMMITTED:无进行中尝试,忽略且分数不变 */
+            mj_frame_t late = {
+                .type = MJ_FRAME_COMMITTED,
+                .tid = tid, .amount = amount, .name = "PEER",
+            };
+            mjrt_inject(&late, -40);
+            assert(s_state == PG_COMPUTE && s_score == score_before);
+
+            mjrt_key(BSP_BTN_UP); mjrt_key(BSP_BTN_OK);  /* 返回 chip → HOME */
+            assert(s_state == PG_HOME);
+        }
+    }
+    mjrt_shutdown();
 
     /* ── 11) R-ADJ2:ADJUST 确认即本地生效 + 非阻塞广播(新 tid/delta/新分/昵称) ── */
     nvs_stub_reset();
