@@ -394,6 +394,7 @@ static lv_obj_t *card_new(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_t *c = lv_obj_create(parent);
     lv_obj_align(c, LV_ALIGN_TOP_LEFT, x, y);
     lv_obj_set_size(c, w, h);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE); /* 内容按设计恰合尺寸,禁滚动防滚动条/自滚偏移 */
     lv_obj_add_style(c, gold ? &st_gold : &st_card, 0);
     if (focusable) {
         lv_obj_add_style(c, gold ? &st_gold_focus : &st_card_focus, LV_STATE_FOCUSED);
@@ -752,11 +753,13 @@ static void build_compute(void)
         lv_obj_set_style_radius(bar, 0, 0);
 
         /* R6/D1:标题左对齐(列宽 MJ_COMP_TITLE_W,最长 荣和/自摸 上界 88px);
-         * 值列卡片内右对齐(x 由卡宽-内边距推出,不再钉死 122),行高 40、字行高 24:y=8 垂直居中 */
+         * 值列卡片内右对齐(x 由卡宽-内边距推出,不再钉死 122);
+         * 垂直统一 LV_ALIGN_LEFT_MID 自居中——与字体 line_height/base_line 度量脱钩
+         * (手算 y=8 在真机上压卡片下沿,居中元素 chip/发送钮不受影响,故对齐到同一模式) */
         label_new(card, comp_row_title(logical), MJ_COL_DIM,
-                  LV_ALIGN_TOP_LEFT, MJ_COMP_TITLE_X, 8, false);
+                  LV_ALIGN_LEFT_MID, MJ_COMP_TITLE_X, 0, false);
         lv_obj_t *val = label_new(card, "", MJ_COL_TEXT,
-                                  LV_ALIGN_TOP_LEFT, MJ_COMP_VALUE_X, 8, false);
+                                  LV_ALIGN_LEFT_MID, MJ_COMP_VALUE_X, 0, false);
         lv_obj_set_width(val, MJ_COMP_VALUE_W);
         lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
         s_ui.comp_value[logical] = val;
@@ -770,9 +773,9 @@ static void build_compute(void)
     lv_obj_center(send_lbl);
 
     lv_obj_t *pay_bar = card_new(s_scr, MJ_MARGIN, MJ_PAY_Y, 216, MJ_PAY_H, false, false);
-    label_new(pay_bar, MJT_TO_PAY, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, MJ_COMP_TITLE_X, 2, false);
+    label_new(pay_bar, MJT_TO_PAY, MJ_COL_DIM, LV_ALIGN_LEFT_MID, MJ_COMP_TITLE_X, 0, false);
     lv_obj_t *pay = label_new(pay_bar, "", MJ_COL_GOLD,
-                              LV_ALIGN_TOP_LEFT, MJ_COMP_VALUE_X, 2, false);
+                              LV_ALIGN_LEFT_MID, MJ_COMP_VALUE_X, 0, false);
     lv_obj_set_width(pay, MJ_COMP_VALUE_W);
     lv_obj_set_style_text_align(pay, LV_TEXT_ALIGN_RIGHT, 0);
     s_ui.comp_pay = pay;
@@ -1243,11 +1246,12 @@ static void build_settings_ready(void)
                              LV_ALIGN_TOP_MID, 0, MJ_SET_URL_Y, false);
 
     lv_obj_t *reset_card = card_new(s_scr, MJ_MARGIN, MJ_SET_RESET_Y, 216, 40, false, true);
-    label_new(reset_card, MJT_RESET, MJ_COL_DIM, LV_ALIGN_TOP_LEFT, 8, 8, false);
-    /* R5/D5:值列宽按文案像素上界实测适配(重置30000),卡片内右对齐不溢出 */
+    label_new(reset_card, MJT_RESET, MJ_COL_DIM, LV_ALIGN_LEFT_MID, 8, 0, false);
+    /* R5/D5:值列宽按文案像素上界实测适配(重置30000),卡片内右对齐不溢出;
+     * 垂直 LEFT_MID 自居中(与给分页行同一模式,脱钩字行高度量) */
     int rtw = mj_text_width_px(MJT_RESET_TO);
     lv_obj_t *val = label_new(reset_card, MJT_RESET_TO, MJ_COL_TEXT,
-                              LV_ALIGN_TOP_LEFT, 216 - MJ_COMP_PAD_X - rtw, 8, false);
+                              LV_ALIGN_LEFT_MID, 216 - MJ_COMP_PAD_X - rtw, 0, false);
     lv_obj_set_width(val, rtw);
     s_ui.set_reset_val = val;
 

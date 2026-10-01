@@ -29,10 +29,18 @@ __attribute__((weak)) bool lv_font_get_glyph_dsc(const lv_font_t *font,
 
 /* ---- selectors / states / style props not covered by demo_test_stubs.h ---- */
 #define LV_ALIGN_CENTER 3
+#define LV_ALIGN_LEFT_MID 7
 #define LV_TEXT_ALIGN_RIGHT 1
 #define LV_STATE_FOCUSED 0x0008
 #define LV_STYLE_BG_COLOR 1
 #define LV_STYLE_BORDER_COLOR 2
+#define LV_OBJ_FLAG_SCROLLABLE (1u << 0)
+
+/* Real LVGL clears object flags; the host records nothing for flags. */
+__attribute__((weak)) void lv_obj_clear_flag(lv_obj_t *obj, unsigned flag)
+{
+    (void)obj; (void)flag;
+}
 
 /* ---- style objects: parsed but otherwise ignored on the host ---- */
 typedef unsigned short lv_style_prop_t;
