@@ -162,3 +162,45 @@ The page UI SHALL use Chinese copy, rendered entirely by the purpose-built subse
 
 - **WHEN** the page renders all copy on home/compute/send/receive/adjust/settings screens
 - **THEN** every CJK code point exists in the selected font and renders as a real glyph, not a placeholder
+
+### Requirement: R-ADJ1 Adjust Frame Codec
+
+The protocol module (`main/mahjong_proto.{c,h}`) SHALL define a new frame type `MJ_FRAME_ADJUST = 3` whose payload carries, in addition to the common header (`type`, `tid`): the signed adjustment amount `delta` (may be negative), the sender's resulting score `score` (may be negative), and the sender nickname `name` (≤ 16 bytes, same rule as `mj_frame_t`). Encoding and decoding SHALL round-trip exactly, including negative `delta`/`score`, and SHALL reject malformed payloads the same way existing OFFER/COMMITTED frames are rejected (CRC16 mismatch, bad length, bad type).
+
+#### Scenario: Round-trip with negative delta
+
+- **WHEN** a frame with `type=MJ_FRAME_ADJUST, tid=0xABCD, delta=-1000, score=29000, name="MJ-1A2B"` is encoded then decoded
+- **THEN** all fields match the original values
+
+#### Scenario: Corrupted payload rejected
+
+- **WHEN** one payload byte is flipped after encoding
+- **THEN** decoding fails with the CRC16 check
+
+### Requirement: R-ADJ2 Broadcast On Adjust
+
+When the user confirms an adjustment on the ADJUST page (OK on a ±100/±1000 step, `main/demo_mahjong.c:878`), the device SHALL apply the delta to the local score (existing behavior) and SHALL broadcast a `MJ_FRAME_ADJUST` frame via `mj_transfer_send()` carrying a fresh random `tid`, the applied `delta`, the resulting local score, and the local nickname. The broadcast MUST NOT block the button callback path; if the transfer layer is not running, the adjustment still applies locally and the broadcast is skipped.
+
+#### Scenario: Adjust +1000 broadcasts
+
+- **WHEN** the local score is 30000 and the user confirms +1000
+- **THEN** the local score becomes 31000 and one ADJUST frame with `delta=1000, score=31000` is broadcast
+
+#### Scenario: Transfer layer stopped
+
+- **WHEN** the transfer layer is stopped and the user confirms -100
+- **THEN** the local score decreases by 100 and no frame is sent
+
+### Requirement: R-ADJ3 Peer Reminder Popup
+
+On receiving a `MJ_FRAME_ADJUST` frame, the device SHALL apply `tid` de-duplication (same rule as OFFER) and, for a new `tid`, display a modal popup showing the peer nickname, the signed delta with ± sign, and the peer's resulting score (text equivalent to "peer adjusted ±X points, current score Y"). The popup SHALL NOT apply the RSSI distance gate (reminders are informational), SHALL NOT modify the local score, and SHALL be dismissed by any of UP/DOWN/OK. While the popup is visible, incoming OFFER frames SHALL be dropped (consistent with the existing receive path, `main/demo_mahjong.c:1163`).
+
+#### Scenario: New adjustment reminder
+
+- **WHEN** an ADJUST frame arrives with a previously unseen `tid`, `delta=-1000, score=29000, name="MJ-1A2B"`
+- **THEN** a popup shows `MJ-1A2B`, `-1000`, and `29000`, and the local score is unchanged
+
+#### Scenario: Duplicate tid suppressed
+
+- **WHEN** the same ADJUST frame (`tid` already seen) arrives again
+- **THEN** no popup is shown
