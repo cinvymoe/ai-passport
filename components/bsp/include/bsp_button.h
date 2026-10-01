@@ -3,6 +3,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 // 按键索引。数量用 bsp_pins.h 的 BSP_BTN_COUNT(硬件属性,归引脚表管),
@@ -56,3 +57,8 @@ uint32_t bsp_button_glitch_count(void);
 // ★ 换了分压/上拉阻值后,用它测出自己的三档电压,再改 bsp_pins.h 的 BSP_BTN_MV_TABLE。
 // 读取失败返回 -1。
 int bsp_button_read_mv(void);
+
+// 当前是否有键按住:读 bsp_button_read_mv(),按下时电压落在三键窗口内(最高
+// 1899 mV),释放约 3300 mV;以 bsp_pins.h 的 BSP_BTN_MV_RELEASED_MIN 为界。
+// 读取失败(-1,如未初始化)按未按住处理,不阻塞休眠判定。
+bool bsp_button_is_pressed(void);

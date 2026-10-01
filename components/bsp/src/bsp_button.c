@@ -292,6 +292,13 @@ int bsp_button_read_mv(void) {
     return mv;
 }
 
+// 当前是否有键按住:按下时电压落在三键窗口内(最高 1899 mV),松开约 3300 mV;
+// 以 bsp_pins.h 的释放下限为界,读取失败(-1,如未初始化)按未按住处理。
+bool bsp_button_is_pressed(void) {
+    int mv = bsp_button_read_mv();
+    return mv >= 0 && mv < BSP_BTN_MV_RELEASED_MIN;
+}
+
 esp_err_t bsp_button_prepare_deep_sleep(int *level) {
     if (level) *level = 0;
 
