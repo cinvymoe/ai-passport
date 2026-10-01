@@ -138,11 +138,12 @@ static const char *MJ_TAG = "demo_mahjong";
 /* COMPUTE 行内列布局(R6/D1):标题左对齐、值列卡片内右对齐(由卡宽+内边距推出,
  * 不再钉死 x=122)。最长标题 荣和/自摸 像素上界 88px、最长值 < 荣和 > 上界 74px,
  * 列宽余量由宿主断言守护(mj_text_width_px ≤ 列宽)。 */
-#define MJ_COMP_PAD_X      10                 /* 行卡内左右内边距 */
+#define MJ_COMP_PAD_X      10                 /* 行卡内左内边距 */
+#define MJ_COMP_VALUE_PAD_R 18                /* 值列右内边距(目检:值贴右卡边,左移 8px) */
 #define MJ_COMP_VALUE_W    84                 /* 值列宽(≥74 上界 + 余量) */
-#define MJ_COMP_VALUE_X    (216 - MJ_COMP_PAD_X - MJ_COMP_VALUE_W)
+#define MJ_COMP_VALUE_X    (216 - MJ_COMP_VALUE_PAD_R - MJ_COMP_VALUE_W)
 #define MJ_COMP_TITLE_X    MJ_COMP_PAD_X
-#define MJ_COMP_TITLE_W    (MJ_COMP_VALUE_X - MJ_COMP_TITLE_X)   /* 112 */
+#define MJ_COMP_TITLE_W    (MJ_COMP_VALUE_X - MJ_COMP_TITLE_X)   /* 104 */
 
 /* 文本像素宽上界(纯函数,宿主可测;app_font_20 实测标定):
  * CJK 全宽字形 advance 恒为 20px;ASCII 按字形分档取整上界
@@ -745,8 +746,8 @@ static void build_compute(void)
         lv_obj_t *card = card_new(s_scr, MJ_MARGIN, MJ_ROWS_Y + logical * MJ_ROW_STEP,
                                   216, MJ_ROW_H, false, true);
         lv_obj_t *bar = lv_obj_create(card);
-        lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 0, 0);
-        lv_obj_set_size(bar, 4, MJ_ROW_H);
+        lv_obj_align(bar, LV_ALIGN_LEFT_MID, 0, 0); /* 与行文字同一垂直居中机制(目检:竖条未居中) */
+        lv_obj_set_size(bar, 4, MJ_ROW_H - 2 * MJ_BORDER_W);
         lv_obj_set_style_bg_color(bar, lv_color_hex(MJ_COL_CARD), 0);
         lv_obj_set_style_bg_opa(bar, MJ_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
@@ -1254,7 +1255,7 @@ static void build_settings_ready(void)
      * 垂直 LEFT_MID 自居中(与给分页行同一模式,脱钩字行高度量) */
     int rtw = mj_text_width_px(MJT_RESET_TO);
     lv_obj_t *val = label_new(reset_card, MJT_RESET_TO, MJ_COL_TEXT,
-                              LV_ALIGN_LEFT_MID, 216 - MJ_COMP_PAD_X - rtw, 0, false);
+                              LV_ALIGN_LEFT_MID, 216 - MJ_COMP_VALUE_PAD_R - rtw, 0, false);
     lv_obj_set_width(val, rtw);
     s_ui.set_reset_val = val;
 
