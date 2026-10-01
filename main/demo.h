@@ -19,3 +19,4 @@ typedef struct {
 void demo_mahjong_enter(void); void demo_mahjong_exit(void);
 void demo_mahjong_key(bsp_btn_t btn, bsp_btn_ev_t ev);
 esp_err_t demo_mahjong_start(void); esp_err_t demo_mahjong_stop(void);
+bool demo_mahjong_busy(void);   // 配网流程激活期间为真(app_power 豁免依据)

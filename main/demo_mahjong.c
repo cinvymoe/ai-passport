@@ -1765,6 +1765,8 @@ esp_err_t demo_mahjong_start(void)
     return ESP_OK;
 }
 
+bool demo_mahjong_busy(void) { return s_webconf_active; }
+
 esp_err_t demo_mahjong_stop(void)
 {
     /* 1) 页面任务优雅退出(应答握手,参照 demo_audio) */

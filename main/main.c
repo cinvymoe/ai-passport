@@ -10,6 +10,7 @@
 #include "demo.h"
 #include "demo_navigation.h"
 #include "key_guard.h"
+#include "app_power.h"
 #include "lvgl.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -85,9 +86,30 @@ static void input_dispatch_deinit(void) {
 #define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
 static key_guard_t s_key_guard;
 
+// 仅入睡路径调用:先关闸再收尾,防止 teardown 期间 input_task 再向已删除的页面队列投递。
+static void input_dispatch_suspend(void) {
+    s_input_ready = false;
+    if (s_input_queue) xQueueReset(s_input_queue);
+}
+
+// 入睡专用收尾(main.c 内,可访问静态输入派发状态):
+static int sleep_teardown(void) {
+    input_dispatch_suspend();
+    return demo_mahjong_stop() == ESP_OK ? 0 : -1;   // demo_mahjong_stop: demo_mahjong.c:1768
+}
+
+// 装配表:空闲满 10 s、无配网豁免、无按键按住三者同时成立才允许入睡。
+static const app_power_config_t s_power_cfg = {
+    .idle_timeout_ms = APP_POWER_IDLE_TIMEOUT_MS,
+    .busy = demo_mahjong_busy,
+    .teardown = sleep_teardown,
+    .key_pressed = bsp_button_is_pressed,
+};
+
 // button callbacks run on the shared esp_timer task; enqueue only and return immediately.
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
     (void)user;
+    app_power_activity_reset();  // 任何按键都算活跃,先于入队闸门判断
     // Consume the guard before the readiness check: a release can arrive after the
     // post-init voltage sample but before input dispatch is ready, and dropping it
     // here would leave the guard armed to swallow the next real press.
@@ -122,6 +144,9 @@ static void enter_mahjong(void) {
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "麻将页启动失败: %s", esp_err_to_name(e));
     }
+
+    // 页面与慢服务全部就绪后才开始空闲巡检,避免启动阶段被误判空闲。
+    app_power_start(&s_power_cfg);
 }
 
 void app_main(void) {

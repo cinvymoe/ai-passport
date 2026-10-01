@@ -11,6 +11,8 @@ idf_component_register(
          "mahjong_webconf.c"
          "dns_server.c"
          "demo_mahjong.c"
+         "app_power.c"
+         "app_power_idle.c"
     INCLUDE_DIRS "."
     REQUIRES bsp esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash
     PRIV_REQUIRES esp_http_server lwip

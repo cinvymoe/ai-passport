@@ -53,7 +53,8 @@ class DeepSleepContractTest(unittest.TestCase):
         cls.battery = read("components/bsp/src/bsp_battery.c")
         cls.display = read("components/bsp/src/bsp_display.c")
         cls.i2c = read("components/bsp/src/bsp_i2c.c")
-        cls.demo = read("main/demo_low_power.c")
+        cls.power = read("main/app_power.c")
+        cls.button = read("components/bsp/src/bsp_button.c")
 
     def test_es8311_force_sleep_sequence_is_complete_and_ordered(self) -> None:
         expected = [
@@ -139,19 +140,35 @@ class DeepSleepContractTest(unittest.TestCase):
                         init.index("spi_bus_initialize"))
 
     def test_terminal_shutdown_order_precedes_deep_sleep(self) -> None:
-        body = function_body(self.demo, "sleep_task")
+        # 空闲自动深睡(change auto-sleep-power-save T3)的关机顺序即 R5 契约:
+        # teardown → 电量计 → 音频 suspend → I2S 引脚 → 共享 I2C → LVGL 锁 →
+        # LCD → 按键 pad 交接 → 武装 GPIO 唤醒 → 深睡(app_power.c 首次出现序)。
+        body = function_body(self.power, "power_worker")
         calls = [
+            "teardown()",
             "bsp_battery_sleep()",
             "bsp_audio_sleep()",
             "bsp_audio_prepare_deep_sleep()",
             "bsp_i2c_prepare_deep_sleep()",
+            "bsp_lvgl_lock(",
             "bsp_display_prepare_deep_sleep()",
+            "bsp_button_prepare_deep_sleep(&level)",
+            "esp_deep_sleep_enable_gpio_wakeup(",
             "esp_deep_sleep_start()",
         ]
         positions = [body.index(call) for call in calls]
         self.assertEqual(positions, sorted(positions))
-        self.assertLess(body.index("bsp_lvgl_lock(1000)"),
+        self.assertLess(body.index("bsp_lvgl_lock("),
                         body.index("bsp_display_prepare_deep_sleep()"))
+
+    def test_button_pad_handover_releases_driver_before_gpio_reconfig(self) -> None:
+        # bsp_button.c 整文件首次出现序:删驱动 → 释放 ADC unit → 数字 pad 重配。
+        self.assertLess(self.button.index("iot_button_delete"),
+                        self.button.index("adc_oneshot_del_unit"))
+        self.assertLess(self.button.index("adc_oneshot_del_unit"),
+                        self.button.index("gpio_set_direction"))
+        # 武装 GPIO 唤醒是 app_power.c 关机顺序(R5)的职责,按键驱动只做 pad 交接。
+        self.assertNotIn("esp_deep_sleep_enable_gpio_wakeup", self.button)
 
 
 if __name__ == "__main__":
