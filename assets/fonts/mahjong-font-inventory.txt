@@ -1,5 +1,5 @@
 # 麻将记分页面字体清单
-生成日期: 2026-10-01(T2 实测打磨:对方/我方精简、删「忽略」、「重置30000」后重生成)
+生成日期: 2026-10-01(T4 中文昵称:新增 app_font_cjk_20 全量 GB2312 字体)
 lv_font_conv: 1.5.3 (bunx lv_font_conv@1.5.3)
 源字体: Noto Sans CJK SC Regular(自系统 NotoSansCJK-Regular.ttc 子字体 #2 经 fonttools 抽出)
 许可: SIL Open Font License 1.1(Noto 为思源黑体同源衍生)
@@ -7,5 +7,6 @@ lv_font_conv: 1.5.3 (bunx lv_font_conv@1.5.3)
 app_font_20 码点: 0x20-0x7E(ASCII), 0xB1(±), 以下 CJK(58 字):
 0x4E00,0x4EB2,0x4ED8,0x5206,0x5230,0x524D,0x529F,0x53D6,0x542F,0x548C,0x56DE,0x5728,0x5907,0x5931,0x5B50,0x5BF9,0x5C06,0x5DF2,0x5E94,0x5F00,0x5F53,0x5F85,0x6210,0x6211,0x626B,0x6478,0x6536,0x6570,0x6574,0x65B9,0x6635,0x672A,0x6765,0x6B63,0x6D88,0x756A,0x7801,0x786E,0x79F0,0x7B26,0x7B49,0x7ED9,0x7F6E,0x81EA,0x8363,0x8BA4,0x8BB0,0x8BBE,0x8BD5,0x8BF7,0x8C03,0x8D25,0x8FD1,0x8FD4,0x914D,0x91CD,0x9760,0x9EBB
 app_font_40 码点: 0x2D(-), 0x30-0x39(数字), 0x4EB2(亲), 0x5B50(子), 0x5206(分)
-说明: 字符清单自动抽取自 main/mahjong_text.h;新增文案必须重跑 gen-fonts.sh 并更新本清单。 T2 变更: 「对方(亲/子)」「我方(亲/子)」精简为「对方」「我方」、删除 MJT_IGNORE「忽略」、「重置为30000」缩短为「重置30000」——移除字形: 为 忽 略(ASCII 括号/斜杠本就在 0x20-0x7E 区间);新增字形: 无。CJK 字形 advance 恒为字号 20px,布局列宽常量据此实测标定。
+app_font_cjk_20 码点(T4/D6 中文昵称): 0x20-0x7E(ASCII) ∪ assets/fonts/gb2312.txt 全部 6763 字(GB2312 双字节区 B0A1-F7FE);生成后实际 cmap 另含 URO 区间内少量源字体多对一反查字形(一致性契约见 tests/test_mahjong_fonts.py:两向夹逼 = ⊇ gb2312∪ASCII 且不出 ASCII/CJK 区间)。用途:昵称三面(HOME/SETTINGS/调整弹窗对端名)与保存字形谓词的 cmap 判据;20px/bpp4,与 app_font_20 同参。清单资产 assets/fonts/gb2312.txt 由 python3 按 GB2312 双字节全区间解码生成,勿手改。
+说明: 字符清单自动抽取自 main/mahjong_text.h;新增文案必须重跑 gen-fonts.sh 并更新本清单。 T2 变更: 「对方(亲/子)」「我方(亲/子)」精简为「对方」「我方」、删除 MJT_IGNORE「忽略」、「重置为30000」缩短为「重置30000」——移除字形: 为 忽 略(ASCII 括号/斜杠本就在 0x20-0x7E 区间);新增字形: 无。CJK 字形 advance 恒为字号 20px,布局列宽常量据此实测标定。 T4 变更: 新增 app_font_cjk_20 与 gb2312.txt 清单;昵称渲染与校验规则见 main/mahjong_store.h(D4 修订版)。
 源字体校验和: sha256 b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a (NotoSansCJK-Regular.ttc)

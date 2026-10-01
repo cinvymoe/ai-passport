@@ -13,6 +13,19 @@
 /* ---- app fonts: real definitions live in assets/fonts on device ---- */
 const lv_font_t app_font_20 __attribute__((weak)) = { 0 };
 const lv_font_t app_font_40 __attribute__((weak)) = { 0 };
+const lv_font_t app_font_cjk_20 __attribute__((weak)) = { 0 };
+
+/* ---- T4/D4:glyph cmap 查询(真实 LVGL 签名;宿主默认无任何字形,
+ * ---- 测试 TU 可经宏改名强定义接管为可控字形集) ---- */
+typedef struct { int unused; } lv_font_glyph_dsc_t;
+__attribute__((weak)) bool lv_font_get_glyph_dsc(const lv_font_t *font,
+                                                 lv_font_glyph_dsc_t *dsc_out,
+                                                 uint32_t letter,
+                                                 uint32_t next_letter)
+{
+    (void)font; (void)dsc_out; (void)letter; (void)next_letter;
+    return false;
+}
 
 /* ---- selectors / states / style props not covered by demo_test_stubs.h ---- */
 #define LV_ALIGN_CENTER 3

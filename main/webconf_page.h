@@ -1,9 +1,13 @@
 /* webconf_page.h —— T5:内嵌单页配网页面( captive portal )。
  *
  * 以 C 字符串宏(而非 EMBED_FILES)内嵌:页面与占位符集中在单一头文件,
- * 不新增构建文件。纯 ASCII、无外部 CSS/JS/图片,适配 iOS CNA 迷你 WebView;
- * 唯一动态内容是模板中的 __NICK__ 占位符,mahjong_webconf.c 在 GET /
- * 时以当前昵称替换(昵称字符集 [A-Za-z0-9],无需 HTML 转义)。
+ * 无外部 CSS/JS/图片,适配 iOS CNA 迷你 WebView。唯一动态内容是模板中的
+ * __NICK__ 占位符,mahjong_webconf.c 在 GET / 时以当前昵称替换(UTF-8
+ * 昵称 ≤15 字节,合法且无需 HTML 转义:白名单 [A-Za-z0-9-] 与 CJK 均无
+ * < > & ' " 等敏感字符)。
+ * T4/D4:输入放行中文;maxlength 由 JS 按 UTF-8 字节计数(≤15 字节,
+ * TextEncoder),浏览器原 maxlength 按字符计数挡不住 6+ 汉字,弃用。
+ * 页面含中文提示文案,文件为 UTF-8(手机端渲染,不进设备字体清单)。
  */
 #pragma once
 
@@ -30,12 +34,22 @@
     "<h1>Mahjong Score - Nickname</h1>"                            \
     "<p>Current nickname: <b>" WEBCONF_PAGE_NICK_TOKEN "</b></p>"  \
     "<form method=\"POST\" action=\"/save\">"                      \
-    "<input type=\"text\" name=\"name\" maxlength=\"8\"" \
-    " pattern=\"[A-Za-z0-9]{1,8}\" placeholder=\"Cinvy123\"" \
+    "<input type=\"text\" name=\"name\" placeholder=\"东风ABC\"" \
     " autocomplete=\"off\" required>" \
     "<button type=\"submit\">Save nickname</button>"               \
     "</form>"                                                      \
-    "<p class=\"rule\">1-8 characters, A-Z a-z 0-9 only.</p>"      \
+    "<p class=\"rule\" id=\"rule\">支持中文,最长 5 个汉字或 8 个字母(共 15 字节)。</p>" \
+    "<script>"                                                     \
+    "var fm=document.querySelector('form');"                      \
+    "fm.addEventListener('submit',function(e){"                   \
+    "var v=fm.querySelector('input[name=name]').value;"           \
+    "if(new TextEncoder().encode(v).length>15){"                  \
+    "e.preventDefault();"                                          \
+    "var r=document.getElementById('rule');"                      \
+    "r.textContent='太长:最多 15 字节(5 个汉字)。';"          \
+    "r.style.color='#b00020';"                                     \
+    "}});"                                                         \
+    "</script>"                                                    \
     "</body></html>"
 
 /* POST /save 成功页(snprintf 格式串,含一个 %s = 新昵称)。 */
@@ -60,7 +74,7 @@
     "text-align:center;padding:48px 24px}h1{color:#b00020;font-size:22px}" \
     "p{font-size:15px}a{font-size:16px;color:#2f6fdb}</style></head><body>" \
     "<h1>Invalid nickname</h1>"                                    \
-    "<p>Use 1-8 characters: A-Z a-z 0-9 only.</p>"                 \
+    "<p>仅限中文、字母 A-Z a-z、数字 0-9 与连字符 - ,最长 15 字节(5 个汉字)。</p>" \
     "<p><a href=\"/\">Back</a></p></body></html>"
 
 /* POST /save 持久化失败(未注册 save 钩子或钩子失败)。 */

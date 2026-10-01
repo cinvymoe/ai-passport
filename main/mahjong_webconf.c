@@ -43,10 +43,11 @@ static uint32_t webconf_rand_u32(void)
 /* 会话状态:密码只在 RAM,stop 清零(机密纪律)。 */
 static bool s_active;
 static char s_ssid[MJ_WEBCONF_SSID_MAX + 1];  /* AP 身份(会话内不变) */
-static char s_name[8 + 1];                    /* 页面展示的昵称(保存后更新) */
+static char s_name[MJ_NAME_MAX_BYTES + 1];    /* 页面展示的昵称(保存后更新) */
 static char s_password[MJ_WEBCONF_PASSWORD_LEN + 1];
 static mj_webconf_save_fn s_save_hook;
 static mj_webconf_saved_fn s_saved_cb;
+static mj_webconf_codepoint_fn s_cp_pred;     /* D4 层②:NULL=仅结构校验 */
 
 /* 生成每会话随机密码(10 位,无偏采样)。 */
 static void webconf_generate_password(void)
@@ -71,7 +72,7 @@ static void webconf_session_begin(const char *ssid)
     }
     s_ssid[n] = '\0';
 
-    size_t name_len = (n > 8) ? 8 : n; /* 昵称按 store 规则 ≤8,防御性截断 */
+    size_t name_len = (n > MJ_NAME_MAX_BYTES) ? MJ_NAME_MAX_BYTES : n;
     memcpy(s_name, s_ssid, name_len);
     s_name[name_len] = '\0';
 
@@ -90,15 +91,27 @@ static void webconf_session_end(void)
 
 bool mj_webconf_nickname_valid(const char *name)
 {
-    if (name == NULL) return false;
-    size_t len = strlen(name);
-    if (len < 1 || len > 8) return false;
-    for (size_t i = 0; i < len; ++i) {
-        char c = name[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9'))) return false;
+    /* 层①:结构校验(唯一事实源 mahjong_store.h,与 store 保存路径同源)。 */
+    if (!mj_store_name_struct_valid(name)) return false;
+
+    /* 层②:已注册码点谓词时逐码点判定(无字形即拒)。结构校验已保证
+     * 全串良构 UTF-8,此处解码不会失败。 */
+    if (s_cp_pred != NULL) {
+        size_t len = strlen(name);
+        for (size_t i = 0; i < len;) {
+            uint32_t cp;
+            size_t adv;
+            (void)mj_utf8_decode(name + i, len - i, &cp, &adv);
+            if (!s_cp_pred(cp)) return false;
+            i += adv;
+        }
     }
     return true;
+}
+
+void mj_webconf_set_codepoint_predicate(mj_webconf_codepoint_fn pred)
+{
+    s_cp_pred = pred;
 }
 
 const char *mj_webconf_ap_password(void)
@@ -126,8 +139,19 @@ void mj_webconf_set_on_nickname_saved(mj_webconf_saved_fn cb)
     s_saved_cb = cb;
 }
 
-/* 从 urlencoded 表单体提取 name 值(原样,不解码——合法字符集 [A-Z0-9]
- * 本就不被浏览器编码;出现 %-编码即属非法,交由昵称校验拒绝)。 */
+/* 十六进制位:%XX 解码用;非法字符返回 -1。 */
+static int webconf_hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* 从 urlencoded 表单体提取并解码 name 值。浏览器对中文昵称的表单体按
+ * application/x-www-form-urlencoded 发送(UTF-8 字节 → %XX),故 %XX 必须
+ * 解码;截断/非法 hex 即整体失败。'+' 不转义为空格:空格与裸 '+' 均不在
+ * 白名单,交由昵称校验拒绝(合法 '+' 会被浏览器编码为 %2B,解码后还原)。 */
 static bool webconf_extract_name(const char *body, char *out, size_t out_cap)
 {
     if (body == NULL || out == NULL || out_cap == 0) return false;
@@ -135,10 +159,32 @@ static bool webconf_extract_name(const char *body, char *out, size_t out_cap)
     if (p == NULL) return false;
     p += 5;
     size_t n = 0;
-    while (p[n] != '\0' && p[n] != '&') ++n;
-    if (n >= out_cap) return false;
-    memcpy(out, p, n);
-    out[n] = '\0';
+    while (p[n] != '\0' && p[n] != '&') {
+        if (p[n] == '%') {
+            int hi = webconf_hex_val(p[n + 1]);
+            int lo = (hi >= 0) ? webconf_hex_val(p[n + 2]) : -1;
+            if (hi < 0 || lo < 0) return false; /* 截断/非法编码(含 '\0' 终止) */
+            n += 3;
+        } else {
+            ++n;
+        }
+    }
+    /* 解码后写出(输出至多与原串等长:每 3 字节 %XX 收敛为 1 字节) */
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+        char c = p[i];
+        if (c == '%') {
+            int hi = webconf_hex_val(p[i + 1]);
+            int lo = webconf_hex_val(p[i + 2]);
+            out[o++] = (char)((hi << 4) | lo);
+            i += 3;
+        } else {
+            out[o++] = c;
+            ++i;
+        }
+        if (o >= out_cap) return false;
+    }
+    out[o] = '\0';
     return true;
 }
 
@@ -175,9 +221,11 @@ static esp_netif_t *s_ap_netif; /* 每次开机只创建一次,跨会话复用 *
 static bool s_wifi_inited;
 static bool s_wifi_started;
 
-/* GET / 页面渲染缓冲:静态而非 httpd 栈(默认栈 4 KB,页面 ~1.2 KB
- * 放栈上太挤);单服务器单页面,会话生命周期内独占。 */
-static char s_page[1400];
+/* GET / 页面渲染缓冲:静态而非 httpd 栈(默认栈 4 KB;页面 ~1.4 KB
+ * 放栈上太挤);单服务器单页面,会话生命周期内独占。
+ * T4:页面含中文提示与 UTF-8 字节计数 JS,模板 ~1.4 KB;s_page 随之扩到
+ * 1536(渲染上限 = 模板 + 15B 昵称 - 8B 占位符)。 */
+static char s_page[1536];
 
 _Static_assert(sizeof(WEBCONF_PAGE_HTML) + 32 <= sizeof(s_page),
                "s_page too small for WEBCONF_PAGE_HTML + nickname");
@@ -236,8 +284,9 @@ static esp_err_t webconf_h_root(httpd_req_t *req)
 
 static esp_err_t webconf_h_save(httpd_req_t *req)
 {
-    /* 表单体只有 "name=XXXXXXXX"(≤16 字节);超长一律拒绝。 */
-    char body[32];
+    /* 表单体:解码后 name ≤15 字节;原样编码最坏 15×3(%XX)+ "name=" +
+     * 截断残留,96 字节封顶。超长一律拒绝。 */
+    char body[96];
     if (req->content_len == 0 || req->content_len > sizeof(body) - 1) {
         return webconf_send_page(req, "400 Bad Request", WEBCONF_PAGE_ERROR);
     }

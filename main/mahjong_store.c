@@ -16,14 +16,9 @@
 
 static bool mj_store_name_valid(const char *name)
 {
-    size_t len = strlen(name);
-    if (len < 1 || len > MJ_NAME_STORE_MAX) return false;
-    for (size_t i = 0; i < len; ++i) {
-        char c = name[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9'))) return false;
-    }
-    return true;
+    /* D4 修订版结构规则(唯一事实源在 mahjong_store.h):
+     * 良构 UTF-8、≤15 字节、[A-Za-z0-9-] ∪ U+4E00-U+9FFF。 */
+    return mj_store_name_struct_valid(name);
 }
 
 // "MJ-XXXX":STA MAC 末 2 字节 hex;MAC 读取失败时退化为 "MJ-0000"。
@@ -41,7 +36,7 @@ static void mj_store_default_name(char *name, size_t cap)
 static esp_err_t mj_store_write_defaults(nvs_handle_t handle, char *name,
                                          size_t name_cap)
 {
-    char default_name[MJ_NAME_STORE_MAX + 1];
+    char default_name[MJ_NAME_MAX_BYTES + 1];
     mj_store_default_name(default_name, sizeof(default_name));
 
     size_t needed = strlen(default_name) + 1;
@@ -67,7 +62,7 @@ esp_err_t mj_store_load(int32_t *score, char *name, size_t name_cap)
     if (err != ESP_OK) return err;
 
     int32_t stored_score = 0;
-    char stored_name[MJ_NAME_STORE_MAX + 1];
+    char stored_name[MJ_NAME_MAX_BYTES + 1];
     size_t stored_len = sizeof(stored_name);
     bool have_score = (nvs_get_i32(handle, MJ_STORE_KEY_SCORE, &stored_score) == ESP_OK);
     bool have_name = (nvs_get_str(handle, MJ_STORE_KEY_NAME, stored_name, &stored_len) == ESP_OK);

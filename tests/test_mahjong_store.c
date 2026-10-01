@@ -56,32 +56,50 @@ int main(void)
     assert(score == -300);
     assert(strcmp(name, "P2") == 0);
 
-    // 边界:8 字符昵称合法
+    // 边界:15 字节 ASCII 昵称合法(1..MJ_NAME_MAX_BYTES)
     assert(mj_store_save(1, "ABCDEFGH") == ESP_OK);
     assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
     assert(score == 1);
     assert(strcmp(name, "ABCDEFGH") == 0);
 
-    // 用例 2b:大小写混合昵称(R3 放宽:[A-Za-z0-9]{1,8},保存路径真实落 NVS)
-    assert(mj_store_save(2, "Cinvy") == ESP_OK);
+    // 用例 2b:D4 修订版 UTF-8 规则,真实落 NVS 往返
+    assert(mj_store_save(2, "Cinvy") == ESP_OK);        // 大小写混合
     assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
     assert(score == 2);
     assert(strcmp(name, "Cinvy") == 0);
-    assert(mj_store_save(3, "abc123") == ESP_OK); // 小写 + 数字
-    assert(mj_store_save(4, "A") == ESP_OK);      // 1 字符下界
+    assert(mj_store_save(3, "abc123") == ESP_OK);       // 小写 + 数字
+    assert(mj_store_save(4, "A") == ESP_OK);            // 1 字符下界
+    assert(mj_store_save(5, "MJ-1A2B") == ESP_OK);      // '-' 放行(默认名形态)
+    assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
+    assert(score == 5);
+    assert(strcmp(name, "MJ-1A2B") == 0);
+    assert(mj_store_save(6, "东风一号") == ESP_OK);      // 4 汉字 = 12B
+    assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
+    assert(score == 6);
+    assert(strcmp(name, "东风一号") == 0);
+    assert(mj_store_save(7, "五个汉字五") == ESP_OK);    // 5 汉字 = 15B 恰满
+    assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
+    assert(score == 7);
+    assert(strcmp(name, "五个汉字五") == 0);
+    assert(mj_store_save(8, "东风ABC") == ESP_OK);       // 混合 ASCII+CJK(9B)
 
     // 用例 3:非法输入 → ESP_ERR_INVALID_ARG
-    assert(mj_store_save(1, "123456789") == ESP_ERR_INVALID_ARG); // 9 字符
-    assert(mj_store_save(1, "Cinvy 1") == ESP_ERR_INVALID_ARG);   // 空格
-    assert(mj_store_save(1, "") == ESP_ERR_INVALID_ARG);          // 空串
-    assert(mj_store_save(1, NULL) == ESP_ERR_INVALID_ARG);        // NULL
-    assert(mj_store_save(1, "AB-1") == ESP_ERR_INVALID_ARG);      // 连字符
-    assert(mj_store_save(1, "AB!1") == ESP_ERR_INVALID_ARG);      // 符号
+    assert(mj_store_save(1, "六个汉字六个") == ESP_ERR_INVALID_ARG); // 6 汉字 18B > 15
+    assert(mj_store_save(1, "1234567890123456") == ESP_ERR_INVALID_ARG); // 16B ASCII
+    assert(mj_store_save(1, "Hi\xf0\x9f\x8e\xb2") == ESP_ERR_INVALID_ARG); // 🎲 U+1F3B2 越界
+    assert(mj_store_save(1, "\xe4\xb8") == ESP_ERR_INVALID_ARG);   // 截断 UTF-8
+    assert(mj_store_save(1, "\xed\xa0\x80") == ESP_ERR_INVALID_ARG); // 代理区 U+D800
+    assert(mj_store_save(1, "\xc0\xaf") == ESP_ERR_INVALID_ARG);   // 超长编码 '/'
+    assert(mj_store_save(1, "\xef\xbc\xa1") == ESP_ERR_INVALID_ARG); // 全角 Ａ FF21 越界
+    assert(mj_store_save(1, "Cinvy 1") == ESP_ERR_INVALID_ARG);    // 空格
+    assert(mj_store_save(1, "") == ESP_ERR_INVALID_ARG);           // 空串
+    assert(mj_store_save(1, NULL) == ESP_ERR_INVALID_ARG);         // NULL
+    assert(mj_store_save(1, "AB!1") == ESP_ERR_INVALID_ARG);       // 符号
 
-    // 非法 save 不得破坏已存数据(最后一次合法保存为 4/"A")
+    // 非法 save 不得破坏已存数据(最后一次合法保存为 8/"东风ABC")
     assert(mj_store_load(&score, name, sizeof(name)) == ESP_OK);
-    assert(score == 4);
-    assert(strcmp(name, "A") == 0);
+    assert(score == 8);
+    assert(strcmp(name, "东风ABC") == 0);
 
     // 参数守卫
     assert(mj_store_load(NULL, name, sizeof(name)) == ESP_ERR_INVALID_ARG);

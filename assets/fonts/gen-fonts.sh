@@ -49,5 +49,14 @@ bunx "lv_font_conv@${VER}" --font "$FONT_SRC" \
   --range "0x2D,0x30-0x39,0x4EB2,0x5B50,0x5206" --size 40 --bpp 4 --format lvgl --no-compress \
   --lv-font-name app_font_40 --lv-include lvgl.h --output assets/fonts/app_font_40.c
 
+# T4/D6:全量 GB2312 昵称字体(assets/fonts/gb2312.txt = 6763 字清单)
+# + ASCII 可打印区;20px,bpp 与 app_font_20 一致。昵称体积预算 ≤1.5 MB,
+# 超预算时把 BPP_CJK 降为 2 重跑并在 T4 报告记录最终 bpp 与体积。
+BPP_CJK=4
+bunx "lv_font_conv@${VER}" --font "$FONT_SRC" \
+  --range "0x20-0x7E" --symbols "$(cat assets/fonts/gb2312.txt)" \
+  --size 20 --bpp "${BPP_CJK}" --format lvgl --no-compress \
+  --lv-font-name app_font_cjk_20 --lv-include lvgl.h --output assets/fonts/app_font_cjk_20.c
+
 [[ -n "$SC_OTF" ]] && rm -f "$SC_OTF"
-echo "fonts generated: assets/fonts/app_font_20.c assets/fonts/app_font_40.c"
+echo "fonts generated: assets/fonts/app_font_20.c assets/fonts/app_font_40.c assets/fonts/app_font_cjk_20.c"

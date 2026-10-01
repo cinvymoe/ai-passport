@@ -6,6 +6,7 @@
 #include "../main/mahjong_webconf.c"
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -25,20 +26,40 @@ static bool mjwc_password_wellformed(const char *pw)
     return true;
 }
 
+/* D4 层②谓词向量用:拒 "东"(U+4E1C)的假谓词;其余码点放行。 */
+static bool mjwc_pred_no_dong(uint32_t cp) { return cp != 0x4E1C; }
+
 int main(void)
 {
-    /* ── 昵称校验:与 mahjong_store.c [A-Za-z0-9]{1,8} 同源(向量一致) ── */
+    /* ── 昵称校验层①:UTF-8 结构规则(与 store 同源,向量一致) ── */
     assert(mj_webconf_nickname_valid("LUCKY7"));
-    assert(mj_webconf_nickname_valid("Cinvy"));    // 大小写混合(R3 放宽)
+    assert(mj_webconf_nickname_valid("Cinvy"));    // 大小写混合
     assert(mj_webconf_nickname_valid("abc123"));   // 小写 + 数字
     assert(mj_webconf_nickname_valid("A"));        // 1 字符下界
-    assert(mj_webconf_nickname_valid("12345678")); // 8 字符上界
-    assert(!mj_webconf_nickname_valid("123456789")); // 9 字符
+    assert(mj_webconf_nickname_valid("12345678")); // ASCII 中界
+    assert(mj_webconf_nickname_valid("MJ-1A2B"));  // '-' 放行(D4 修订)
+    assert(mj_webconf_nickname_valid("东风一号"));  // 4 汉字 = 12B
+    assert(mj_webconf_nickname_valid("东风ABC"));  // 混合 9B
+    assert(mj_webconf_nickname_valid("五个汉字五")); // 5 汉字 = 15B 恰满
+    assert(!mj_webconf_nickname_valid("六个汉字六个")); // 6 汉字 18B > 15
+    assert(!mj_webconf_nickname_valid("Hi\xf0\x9f\x8e\xb2")); // 🎲 越界
+    assert(!mj_webconf_nickname_valid("\xe4\xb8"));          // 截断 UTF-8
+    assert(!mj_webconf_nickname_valid("\xed\xa0\x80"));      // 代理区 U+D800
+    assert(!mj_webconf_nickname_valid("\xc0\xaf"));          // 超长编码
+    assert(!mj_webconf_nickname_valid("\xef\xbc\xa1"));      // 全角 Ａ 越界
+    assert(!mj_webconf_nickname_valid("1234567890123456"));  // 16B ASCII > 15
     assert(!mj_webconf_nickname_valid("Cinvy 1"));   // 空格
     assert(!mj_webconf_nickname_valid(""));        // 空
-    assert(!mj_webconf_nickname_valid("AB-1"));    // 连字符
     assert(!mj_webconf_nickname_valid("AB!1"));    // 符号
     assert(!mj_webconf_nickname_valid(NULL));
+
+    /* ── 昵称校验层②:码点谓词(默认 NULL=仅结构;注册后逐码点判定) ── */
+    mj_webconf_set_codepoint_predicate(mjwc_pred_no_dong); /* 拒 东 U+4E1C */
+    assert(mj_webconf_nickname_valid("风一号"));     /* 无 东 → 结构过即过 */
+    assert(!mj_webconf_nickname_valid("东风一号"));  /* 含 东 → 谓词拒 */
+    assert(mj_webconf_nickname_valid("Cinvy"));    /* ASCII 不受 CJK 谓词影响 */
+    mj_webconf_set_codepoint_predicate(NULL);      /* 复位默认 */
+    assert(mj_webconf_nickname_valid("东风一号"));   /* NULL=仅结构 */
 
     /* ── 会话外状态:无密码、QR 载荷为空、安全 no-op ── */
     assert(mj_webconf_ap_password()[0] == '\0');
@@ -109,8 +130,17 @@ int main(void)
     assert(webconf_extract_name("name=", name, sizeof(name)));           // 空值交由校验拒
     assert(strcmp(name, "") == 0);
     assert(!webconf_extract_name("name=ABCDEFGHIJKLMNOP", name, sizeof(name))); // 超长不溢出
-    assert(webconf_extract_name("name=%41BC", name, sizeof(name)));      // 原样取出
-    assert(!mj_webconf_nickname_valid(name));                            // 百分号编码被拒
+    /* T4:浏览器按 application/x-www-form-urlencoded 发送中文(%XX 编码) */
+    assert(webconf_extract_name("name=%41BC", name, sizeof(name)));      // 解码 %41 → A
+    assert(strcmp(name, "ABC") == 0);
+    assert(mj_webconf_nickname_valid(name));                             // 解码后合法
+    assert(webconf_extract_name("name=%E4%B8%9C%E9%A3%8E", name, sizeof(name)));
+    assert(strcmp(name, "东风") == 0);                                   // 东风 解码
+    assert(mj_webconf_nickname_valid(name));
+    assert(webconf_extract_name("name=%E4%B8", name, sizeof(name))); // 解码成功…
+    assert(!mj_webconf_nickname_valid(name));   // …但截断 UTF-8 由结构校验拒
+    assert(!webconf_extract_name("name=%ZZ", name, sizeof(name)));       // 非法 hex
+    assert(!webconf_extract_name("name=%4", name, sizeof(name)));        // 截断 hex(尾)
 
     printf("test_mahjong_webconf: all assertions passed\n");
     return 0;

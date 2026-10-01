@@ -19,12 +19,16 @@
 #define lv_obj_add_state            mjrt_shadow_lv_obj_add_state
 #define lv_obj_remove_state         mjrt_shadow_lv_obj_remove_state
 #define lv_obj_set_style_text_color mjrt_shadow_lv_obj_set_style_text_color
+#define lv_obj_set_style_text_font  mjrt_shadow_lv_obj_set_style_text_font
+#define lv_font_get_glyph_dsc       mjrt_shadow_lv_font_get_glyph_dsc
 #include "demo_stubs/mj_page_stubs.h"
 #undef lv_obj_create
 #undef lv_label_create
 #undef lv_obj_add_state
 #undef lv_obj_remove_state
 #undef lv_obj_set_style_text_color
+#undef lv_obj_set_style_text_font
+#undef lv_font_get_glyph_dsc
 
 /* 强定义原型:保证随后并入的 demo_mahjong.c 调用点可见(-Werror 下隐式声明即错) */
 lv_obj_t *lv_obj_create(lv_obj_t *parent);
@@ -32,6 +36,9 @@ lv_obj_t *lv_label_create(lv_obj_t *parent);
 void lv_obj_add_state(lv_obj_t *object, int state);
 void lv_obj_remove_state(lv_obj_t *object, int state);
 void lv_obj_set_style_text_color(lv_obj_t *object, uint32_t color, int selector);
+void lv_obj_set_style_text_font(lv_obj_t *object, const lv_font_t *font, int selector);
+bool lv_font_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_out,
+                           uint32_t letter, uint32_t next_letter);
 void lv_obj_invalidate(lv_obj_t *object); /* 宿主桩未覆盖的 LVGL API,T4 起页面使用 */
 void lv_label_set_text(lv_obj_t *object, const char *text); /* T2:每对象文本记录 */
 int bsp_battery_soc(void);                /* R2:宿主无电量计,返回值由用例注入 */
@@ -93,6 +100,43 @@ void lv_obj_set_style_text_color(lv_obj_t *object, uint32_t color, int selector)
 }
 int bsp_battery_soc(void) { return mjrt_batt_soc; }
 
+/* T4:每对象字体记录(R9 三处昵称面字体句柄断言)+ 可控 CJK 字形集
+ * (D4 层②谓词/sanitize 的字形判据注入;空集=无任何 CJK 字形)。 */
+static const lv_font_t *mjrt_obj_font[MJRT_OBJ_POOL];
+void lv_obj_set_style_text_font(lv_obj_t *object, const lv_font_t *font, int selector)
+{
+    (void)selector;
+    mjrt_obj_font[mjrt_obj_idx(object)] = font;
+}
+static const lv_font_t *mjrt_font_of(const lv_obj_t *o)
+{
+    return mjrt_obj_font[mjrt_obj_idx(o)];
+}
+
+static uint32_t mjrt_cjk_glyphs[32];
+static unsigned mjrt_cjk_glyph_n;
+static void mjrt_set_cjk_glyphs(const char *utf8chars)
+{
+    mjrt_cjk_glyph_n = 0;
+    for (const char *p = utf8chars; *p != '\0';) {
+        uint32_t cp;
+        size_t adv;
+        assert(mj_utf8_decode(p, strlen(p), &cp, &adv));
+        assert(mjrt_cjk_glyph_n < sizeof(mjrt_cjk_glyphs) / sizeof(mjrt_cjk_glyphs[0]));
+        mjrt_cjk_glyphs[mjrt_cjk_glyph_n++] = cp;
+        p += adv;
+    }
+}
+bool lv_font_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_out,
+                           uint32_t letter, uint32_t next_letter)
+{
+    (void)font; (void)dsc_out; (void)next_letter;
+    for (unsigned i = 0; i < mjrt_cjk_glyph_n; i++) {
+        if (mjrt_cjk_glyphs[i] == letter) return true;
+    }
+    return false;
+}
+
 static bool mjrt_focused(const lv_obj_t *o)
 {
     return (mjrt_obj_state[mjrt_obj_idx(o)] & LV_STATE_FOCUSED) != 0;
@@ -123,6 +167,18 @@ static bool mjrt_text_seen_since(const char *text, unsigned marker)
         if (mjrt_text_seq[i] > marker && strcmp(mjrt_obj_text[i], text) == 0) return true;
     }
     return false;
+}
+
+/* T4/R9:按文本定位对象并取其字体句柄(弹窗对端名 label 未存 s_ui,
+ * 以时序过滤+文本匹配定位);找不到返回 NULL。 */
+static const lv_font_t *mjrt_font_of_text(const char *text, unsigned marker)
+{
+    for (unsigned i = 0; i < mjrt_obj_n; i++) {
+        if (mjrt_text_seq[i] > marker && strcmp(mjrt_obj_text[i], text) == 0) {
+            return mjrt_obj_font[i];
+        }
+    }
+    return NULL;
 }
 
 /* ───────────── esp_wifi 桩实现(存活断言,仿 wifi runtime 测试) ───────────── */
@@ -238,6 +294,7 @@ static char mjwc_started_ssid[16];
 static esp_err_t mjwc_start_result = ESP_OK;
 static bool (*mjwc_save_fn)(const char *);
 static void (*mjwc_saved_cb)(const char *);
+static bool (*mjwc_cp_pred)(uint32_t); /* T4:D4 层②谓词注册捕获 */
 static char mjwc_qr_data[96];
 static unsigned mjwc_stop_order;
 
@@ -269,6 +326,7 @@ void mj_webconf_qr_payload(char *buf, size_t len)
 
 void mj_webconf_set_save_hook(bool (*fn)(const char *)) { mjwc_save_fn = fn; }
 void mj_webconf_set_on_nickname_saved(void (*cb)(const char *)) { mjwc_saved_cb = cb; }
+void mj_webconf_set_codepoint_predicate(bool (*pred)(uint32_t)) { mjwc_cp_pred = pred; }
 
 /* ───────────── lv_qrcode 桩(宿主桩 lvgl.h 无此组件) ───────────── */
 lv_obj_t *lv_qrcode_create(lv_obj_t *parent) { mjwc_qr_creates++; return lv_obj_create(parent); }
@@ -382,7 +440,7 @@ static void mjrt_shutdown(void)
 int main(void)
 {
     int32_t stored_score;
-    char stored_name[MJ_NAME_STORE_MAX + 1];
+    char stored_name[MJ_NAME_MAX_BYTES + 1];
     unsigned sends_before;
 
     /* ── 0) R5 布局常量:行高 ≥40px;行不重叠;五行/四行布局应付条与发送按钮均在 240×320 内 ── */
@@ -421,7 +479,9 @@ int main(void)
     assert(s_score == MJ_SCORE_INITIAL);            /* 首次 load 自愈默认 30000 */
     /* 默认名 "MJ-ABCD" 经 sanitize_name 规整(D4:'-' 放行,连字符原样上屏) */
     assert(strcmp(s_name, "MJ-ABCD") == 0);
-    /* 1c) D4:sanitize 保留大小写与 '-';空格/符号等非法字符仍替换为 '0' */
+    /* 1c) D4 修订版 sanitize(UTF-8 感知):大小写/'-' 保留;非法 ASCII→'0';
+     *     有字形 CJK 原样保留(字形集注入);无字形码点→'0';码点边界截断 ≤15B */
+    mjrt_set_cjk_glyphs("东风一号五个汉字");
     snprintf(s_name, sizeof(s_name), "%s", "Cinvy");
     sanitize_name();
     assert(strcmp(s_name, "Cinvy") == 0);               /* 大小写混合原样保留 */
@@ -431,7 +491,25 @@ int main(void)
     snprintf(s_name, sizeof(s_name), "%s", "Ab c#9");
     sanitize_name();
     assert(strcmp(s_name, "Ab0c09") == 0);              /* 非法字符 → '0' */
+    snprintf(s_name, sizeof(s_name), "%s", "东风一号");
+    sanitize_name();
+    assert(strcmp(s_name, "东风一号") == 0);             /* 有字形 CJK 原样(12B) */
+    snprintf(s_name, sizeof(s_name), "%s", "东风ABC");
+    sanitize_name();
+    assert(strcmp(s_name, "东风ABC") == 0);             /* 混合 ASCII+CJK */
+    snprintf(s_name, sizeof(s_name), "%s", "风龜A");    /* 龜 U+9F9C:字形集外 */
+    sanitize_name();
+    assert(strcmp(s_name, "风0A") == 0);                /* 无字形码点 → '0' */
+    snprintf(s_name, sizeof(s_name), "%s", "五个汉字五"); /* 5 汉字 = 15B 恰满 */
+    sanitize_name();
+    assert(strcmp(s_name, "五个汉字五") == 0);           /* 15B 边界原样保留 */
+    snprintf(s_name, sizeof(s_name), "%s", "\xe4\xb8" "A"); /* 东 截断为 2B */
+    sanitize_name();
+    assert(strcmp(s_name, "00A") == 0);                 /* 非良构字节 → '0' */
     snprintf(s_name, sizeof(s_name), "%s", "MJ-ABCD");  /* 恢复 NVS 一致态 */
+    /* T4/R9:HOME 昵称 label 字体句柄 = CJK 字体;其余 UI 文本字体不动 */
+    assert(mjrt_font_of(s_ui.home_name) == &app_font_cjk_20);
+    assert(mjrt_font_of(s_ui.home_batt) == &app_font_20);
     assert(demo_mahjong_start() == ESP_ERR_INVALID_STATE); /* 重复 start 幂等 */
 
     /* ── 1b) R3:HOME 焦点金框随 UP/DOWN 迁移,旧/新焦点同帧 lv_obj_invalidate ── */
@@ -467,10 +545,9 @@ int main(void)
     assert(mj_store_load(&stored_score, stored_name,
                          sizeof(stored_name)) == ESP_OK);
     assert(stored_score == MJ_SCORE_INITIAL + 1000); /* 已持久化 */
-    /* D4 接缝:默认名 "MJ-ABCD" 的 '-' 过不了保存校验,save_or_log 兜底
-     * 以 "MJ0ABCD" 落盘并同步屏上名(记分不丢、屏显与 NVS 一致) */
-    assert(strcmp(stored_name, "MJ0ABCD") == 0);
-    assert(strcmp(s_name, "MJ0ABCD") == 0);
+    /* D4 修订:'-' 在保存校验放行(兜底已删),默认名原样落盘、屏上不变 */
+    assert(strcmp(stored_name, "MJ-ABCD") == 0);
+    assert(strcmp(s_name, "MJ-ABCD") == 0);
     assert(s_t_commit);
     cb_commit_tick(NULL); cb_commit_tick(NULL); cb_commit_tick(NULL);
     assert(mjrt_sends == sends_before + 3);          /* 桩 send 计数 ×3 */
@@ -617,6 +694,7 @@ int main(void)
         int32_t score_before = s_score;
         sends_before = mjrt_sends;
         unsigned m = mjrt_text_clock;
+        uint32_t stale_tid = 0;                      /* 9d:最后一次取消的 tid */
         cb_send_timeout_tick(NULL);                      /* 超时定时器到期 */
         mjrt_pump();                                     /* 消化 MJ_EV_SEND_TIMEOUT */
         assert(s_state == PG_SENDING && s_send_phase == SEND_TIMEOUT);
@@ -660,9 +738,45 @@ int main(void)
             };
             mjrt_inject(&late, -40);
             assert(s_state == PG_COMPUTE && s_score == score_before);
+            stale_tid = tid;                         /* 供 9d minor#2 向量使用 */
 
             mjrt_key(BSP_BTN_UP); mjrt_key(BSP_BTN_OK);  /* 返回 chip → HOME */
             assert(s_state == PG_HOME);
+        }
+
+        /* ── 9d) W1 审查 minor#2:取消 → 立即再进 SEND_WAIT(新 tid)→
+         *        旧 tid 的迟到 COMMITTED 注入 → tid 不匹配被忽略:
+         *        SEND_WAIT 保持、分数不变;新 tid COMMITTED 照常受理(对照)。 ── */
+        {
+            mjrt_key(BSP_BTN_OK);                    /* HOME → COMPUTE */
+            mjrt_key(BSP_BTN_OK);                    /* 番行调值 */
+            mjrt_key(BSP_BTN_DOWN);                  /* 番 1→2 */
+            mjrt_key(BSP_BTN_OK);                    /* 锁定 → 符行 */
+            for (int i = 0; i < 4; i++) {
+                mjrt_key(BSP_BTN_OK); mjrt_key(BSP_BTN_OK); /* 直通发送钮 */
+            }
+            mjrt_key(BSP_BTN_OK);                    /* → SENDING(新 tid) */
+            assert(s_state == PG_SENDING && s_send_phase == SEND_WAIT);
+            assert(s_offer_frame.tid != stale_tid);  /* 新尝试换新 tid */
+            int32_t score_before2 = s_score;
+
+            mj_frame_t stale = {
+                .type = MJ_FRAME_COMMITTED,
+                .tid = stale_tid, .amount = 7700, .name = "PEER",
+            };
+            mjrt_inject(&stale, -40);                /* 旧 tid 迟到帧 */
+            assert(s_state == PG_SENDING && s_send_phase == SEND_WAIT);
+            assert(!s_commit_seen);                  /* 未受理 */
+            assert(s_score == score_before2);        /* 分数不变 */
+
+            mj_frame_t fresh = {
+                .type = MJ_FRAME_COMMITTED,
+                .tid = s_offer_frame.tid, .amount = s_offer_frame.amount,
+                .name = "PEER",
+            };
+            mjrt_inject(&fresh, -40);                /* 对照:新 tid 受理 */
+            assert(s_send_phase == SEND_SUCCESS);
+            assert(s_score == score_before2 - s_offer_frame.amount);
         }
     }
     mjrt_shutdown();
@@ -727,14 +841,17 @@ int main(void)
             .type = MJ_FRAME_OFFER, .tid = 0x3333, .amount = 500, .name = "PEER",
         };
         mj_adjust_t a = { .tid = 0x5A5A, .delta = -1000, .score = 29000 };
-        strcpy(a.name, "MJ-1A2B");
+        strcpy(a.name, "东风一号");                     /* R9:对端中文昵称 */
 
+        unsigned m_popup = mjrt_text_clock;
         mjrt_inject_adjust(&a, -70);                 /* -70 远距:提醒无 RSSI 门控 */
         assert(s_ui.popup);                          /* 弹窗可见 */
         assert(s_adj_popup.tid == 0x5A5A && s_adj_popup.delta == -1000);
-        assert(strcmp(s_adj_popup.name, "MJ-1A2B") == 0);
+        assert(strcmp(s_adj_popup.name, "东风一号") == 0);
         assert(s_score == MJ_SCORE_INITIAL);         /* 提醒不改本机分数 */
         assert(strcmp(test_status, "当前分数29000分") == 0); /* 末次上屏文本=分数行 */
+        /* T4/R9:弹窗对端名 label 字体句柄 = CJK 字体 */
+        assert(mjrt_font_of_text("东风一号", m_popup) == &app_font_cjk_20);
 
         /* 弹窗期间 OFFER 全弃(既有 :1218 语义对提醒弹窗同样生效) */
         for (int i = 0; i < MJ_GATE_STREAK_N; i++) mjrt_inject(&offer_late, -13);
@@ -787,11 +904,13 @@ int main(void)
         assert(mjwc_saw_opening);                       /* 修正案 1:正在开启先于 start */
         assert(strcmp(mjwc_started_ssid, s_name) == 0);
         assert(!s_active && !mjrt_wifi_live);
-        assert(mjwc_save_fn && mjwc_saved_cb);          /* 接缝已注册(修正案 2) */
+        assert(mjwc_save_fn && mjwc_saved_cb && mjwc_cp_pred); /* 接缝已注册(含 T4 谓词) */
         assert(mjwc_qr_creates >= 1);
         assert(strncmp(mjwc_qr_data, "WIFI:T:WPA;S:", 12) == 0);
         assert(strstr(mjwc_qr_data, mjwc_started_ssid) != NULL);
         assert(s_focus_idx == 0);                       /* 默认焦点=返回(防误触重置) */
+        /* T4/R9:设置页昵称行字体句柄 = CJK 字体 */
+        assert(mjrt_font_of(s_ui.set_name) == &app_font_cjk_20);
 
         /* 重置分数入口(R5)与二次确认保留:焦点 1=重置 */
         mjrt_key(BSP_BTN_DOWN);

@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TEXT_HEADER = "main/mahjong_text.h"
 FONT_20 = "assets/fonts/app_font_20.c"
 FONT_40 = "assets/fonts/app_font_40.c"
+FONT_CJK = "assets/fonts/app_font_cjk_20.c"
+GB2312_LIST = "assets/fonts/gb2312.txt"
 FONT_40_REQUIRED = [0x2D, *range(0x30, 0x3A), 0x4EB2, 0x5B50, 0x5206]
 
 
@@ -74,6 +76,34 @@ class MahjongFontCoverage(unittest.TestCase):
         self.assertEqual(
             missing, [], f"app_font_40 missing codepoints: "
             + ", ".join(f"0x{cp:04X}" for cp in missing)
+        )
+
+    def gb2312_codepoints(self) -> set[int]:
+        """assets/fonts/gb2312.txt:每行一个 GB2312 汉字(6763 字清单)。"""
+        chars: set[int] = set()
+        for line in read(GB2312_LIST).splitlines():
+            if line:
+                assert len(line) == 1, f"gb2312.txt 行非单字: {line!r}"
+                chars.add(ord(line))
+        return chars
+
+    def test_cjk_font_covers_gb2312_and_ascii(self):
+        """T4/D6:app_font_cjk_20 cmap ⊇ gb2312.txt ∪ ASCII 0x20-0x7E,
+        且不含 CJK 区间/ASCII 之外的码点(生成管线无越界字形)。
+        R3 的运行时判据是字体 cmap 本身:允许字体含 GB2312 之外、
+        URO 区间之内的字形(源字体多对一 cmap 反查所致),两向夹逼。"""
+        expected = self.gb2312_codepoints() | set(range(0x20, 0x7F))
+        covered = font_coverage(read(FONT_CJK))
+        missing = sorted(expected - covered)
+        self.assertEqual(
+            missing, [], f"app_font_cjk_20 missing codepoints: "
+            + ", ".join(f"0x{cp:04X}" for cp in missing)
+        )
+        stray = sorted(cp for cp in covered
+                       if cp >= 0x7F and not (0x4E00 <= cp <= 0x9FFF))
+        self.assertEqual(
+            stray, [], f"app_font_cjk_20 stray codepoints outside ASCII/CJK: "
+            + ", ".join(f"0x{cp:04X}" for cp in stray)
         )
 
 

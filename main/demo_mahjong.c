@@ -58,6 +58,8 @@ uint32_t esp_random(void);
 #endif
 LV_FONT_DECLARE(app_font_20);
 LV_FONT_DECLARE(app_font_40);
+/* T4/D6:全量 GB2312 昵称字体(HOME/SETTINGS/弹窗昵称行 + 保存谓词字形判据) */
+LV_FONT_DECLARE(app_font_cjk_20);
 
 // 宿主桩 lvgl.h 没有 lv_qrcode(设备侧 CONFIG_LV_USE_QRCODE=y 时 lvgl.h 已有
 // 同型声明;此处仅为宿主编译补原型,配色按桩惯例用 uint32_t 承载)。
@@ -205,7 +207,7 @@ static send_phase_t s_send_phase;
 
 /* 分数与昵称(页面任务私有;UI 刷新持锁读取) */
 static int32_t s_score;
-static char s_name[MJ_NAME_STORE_MAX + 1];
+static char s_name[MJ_NAME_MAX_BYTES + 1]; /* UTF-8 昵称(≤15 字节 + NUL) */
 
 /* COMPUTE 模型(页面任务私有) */
 static uint8_t s_han;
@@ -227,7 +229,7 @@ static settings_phase_t s_set_phase;
 static bool s_webconf_active;         /* mj_webconf_start 成功守卫 */
 static bool s_reset_confirm;
 static bool s_blink_red;
-static char s_name_incoming[MJ_NAME_STORE_MAX + 1]; /* saved_cb→页面任务 昵称信箱 */
+static char s_name_incoming[MJ_NAME_MAX_BYTES + 1]; /* saved_cb→页面任务 昵称信箱 */
 
 /* 焦点(LVGL 状态 + 过渡驱动;comp_refresh 每次重建) */
 #define MJ_FOCUS_MAX 9
@@ -486,44 +488,62 @@ static void show_screen(lv_obj_t *scr)
 
 /* ───────────────────────── 业务小工具 ───────────────────────── */
 
-/* 记分/昵称落盘(D4 接缝):显示名含 '-' 时(默认名 "MJ-XXXX",其连字符由
- * sanitize 放行上屏)过不了保存校验 [A-Za-z0-9](T1 冻结,store 不收 '-')——
- * 记分落盘不被显示名连坐:首次失败即以保存合法名('-'→'0')重试,并同步屏上名,
- * 保证屏显、NVS、后续 SSID/网页昵称处处一致(连字符在首次记分事件后归一)。 */
+/* D4 层②字形谓词(httpd 任务经 webconf 校验调用):ASCII 由结构层白名单
+ * 保证,这里直放;CJK 码点以 app_font_cjk_20 的 cmap 为准——字体无字形的
+ * 码点(GBK 扩展、生僻区)按非法输入拒绝,不会上屏缺字。LVGL 非线程安全:
+ * cmap 查询持 bsp_lvgl_lock 短临界区(与页面任务互斥);拿锁失败按拒绝
+ * 处理(降级安全)。 */
+static bool demo_name_glyph_ok(uint32_t cp)
+{
+    if (cp < 0x80u) return true;
+    lv_font_glyph_dsc_t dsc;
+    if (!bsp_lvgl_lock(MJ_UI_LOCK_MS)) return false;
+    bool ok = lv_font_get_glyph_dsc(&app_font_cjk_20, &dsc, cp, 0);
+    bsp_lvgl_unlock();
+    return ok;
+}
+
+/* 记分/昵称落盘(D4 接缝):昵称合法性已由保存路径保证(store 结构校验 +
+ * webconf 字形谓词;'-' 与字体内 CJK 均合法),直接落盘;失败仅记错误日志,
+ * 不改动屏上昵称(T2 的 '-'→'0' 重试兜底随 D4 修订移除)。 */
 static void save_or_log(void)
 {
     esp_err_t err = mj_store_save(s_score, s_name);
-    if (err == ESP_ERR_INVALID_ARG) {
-        char save_name[MJ_NAME_STORE_MAX + 1];
-        snprintf(save_name, sizeof(save_name), "%s", s_name);
-        for (size_t i = 0; save_name[i] != '\0'; i++) {
-            if (save_name[i] == '-') save_name[i] = '0';
-        }
-        err = mj_store_save(s_score, save_name);
-        if (err == ESP_OK && strcmp(save_name, s_name) != 0) {
-            snprintf(s_name, sizeof(s_name), "%s", save_name);
-            if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                if (s_ui.home_name) lv_label_set_text(s_ui.home_name, s_name);
-                if (s_ui.set_name) lv_label_set_text(s_ui.set_name, s_name);
-                bsp_lvgl_unlock();
-            }
-        }
-    }
     if (err != ESP_OK) {
         ESP_LOGE(MJ_TAG, "分数保存失败: %s", esp_err_to_name(err));
     }
 }
 
-/* 载入后规整昵称(D4):放行 A-Z a-z 0-9 与 '-'(保留大小写与默认名
- * "MJ-XXXX" 的连字符),其余字符统一替换为 '0'。只管显示路径;
- * '-' 不在保存校验集,落盘归一由 save_or_log 兜底。 */
+/* 载入后规整昵称(D4 层③,UTF-8 感知遍历):合法 ASCII 原样保留,其余
+ * ASCII 字节 → '0';有字形的 CJK 整码点保留原文,无字形/非良构码点 → '0';
+ * 总长截断到 ≤MJ_NAME_MAX_BYTES(码点边界,不给协议 name 段留截断风险)。
+ * 只管显示路径;保存合法性由 store 结构校验 + webconf 谓词保证。
+ * 调用点:demo_mahjong_start(store 载入后,不持 LVGL 锁);谓词内部自取短锁。 */
 static void sanitize_name(void)
 {
-    for (size_t i = 0; i < MJ_NAME_STORE_MAX && s_name[i] != '\0'; i++) {
-        char c = s_name[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '-')) s_name[i] = '0';
+    const size_t len = strlen(s_name);
+    size_t out = 0;
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp;
+        size_t adv;
+        if (!mj_utf8_decode(s_name + i, len - i, &cp, &adv)) {
+            s_name[out++] = '0'; /* 非良构字节:替换单个 '0',字节推进 */
+            i += 1;
+            continue;
+        }
+        bool keep = mj_name_codepoint_ok(cp) &&
+                    (cp < 0x80u || demo_name_glyph_ok(cp));
+        if (keep && out + adv <= MJ_NAME_MAX_BYTES) {
+            if (out != i) memmove(s_name + out, s_name + i, adv);
+            out += adv;
+        } else if (!keep) {
+            s_name[out++] = '0'; /* 非法/无字形:整码点替换为一个 '0' */
+        }
+        /* keep 但放不下:码点边界截断(丢弃) */
+        i += adv;
     }
+    s_name[out] = '\0';
 }
 
 static void post_event(const mj_page_event_t *e)
@@ -571,8 +591,9 @@ static void build_home(void)
     lv_obj_set_width(s_ui.home_batt, 60);
     lv_obj_set_style_text_align(s_ui.home_batt, LV_TEXT_ALIGN_RIGHT, 0);
 
-    /* 昵称醒目位(R4):分数卡上方居中,亮色 app_font_20,不再是卡底淡注脚 */
+    /* 昵称醒目位(R4):分数卡上方居中,亮色;T4/D6 换 CJK 字体(中文名原样上屏) */
     s_ui.home_name = label_new(s_scr, s_name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 38, false);
+    lv_obj_set_style_text_font(s_ui.home_name, &app_font_cjk_20, 0);
 
     /* 分数主视觉:216×104 大卡,app_font_40 金色居中 */
     lv_obj_t *card = card_new(s_scr, MJ_MARGIN, 70, 216, 104, false, false);
@@ -1031,7 +1052,9 @@ static void popup_adjust_show(const mj_adjust_t *a)
     s_ui.popup = mask;
 
     lv_obj_t *card = card_new(mask, MJ_MARGIN, 96, 216, 128, false, false);
-    label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 16, false);
+    /* 对端昵称行:T4/D6 换 CJK 字体(弹窗中文昵称原样渲染) */
+    lv_obj_t *name_lbl = label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 16, false);
+    lv_obj_set_style_text_font(name_lbl, &app_font_cjk_20, 0);
     adjust_delta_text(a->delta, buf, sizeof(buf));
     label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 48, false);
     adjust_score_text(a->score, buf, sizeof(buf));
@@ -1146,7 +1169,7 @@ static void adjust_key(bsp_btn_t btn)
 static bool settings_webconf_save(const char *name)
 {
     int32_t score = MJ_SCORE_INITIAL;
-    char tmp[MJ_NAME_STORE_MAX + 1];
+    char tmp[MJ_NAME_MAX_BYTES + 1];
     if (mj_store_load(&score, tmp, sizeof(tmp)) != ESP_OK) return false;
     return mj_store_save(score, name) == ESP_OK;
 }
@@ -1178,6 +1201,8 @@ static lv_obj_t *settings_build_header(void)
     lv_obj_t *back = mj_header_new(s_scr, MJT_SCAN_TITLE);
     s_ui.set_name = label_new(s_scr, s_name, MJ_COL_TEXT,
                               LV_ALIGN_TOP_MID, 0, MJ_SET_NAME_Y, false);
+    /* T4/D6:设置页昵称行同用 CJK 字体(R9 三处昵称面之一) */
+    lv_obj_set_style_text_font(s_ui.set_name, &app_font_cjk_20, 0);
     return back;
 }
 
@@ -1684,9 +1709,11 @@ esp_err_t demo_mahjong_start(void)
     if (s_queue || s_page_task || s_page_active) return ESP_ERR_INVALID_STATE;
 
     /* 网页配网接缝注册(T6):save 钩子保分数写昵称;saved 回调经信箱+
-     * MJ_EV_REFRESH 在页面任务持锁刷新屏上昵称。 */
+     * MJ_EV_REFRESH 在页面任务持锁刷新屏上昵称;T4/D4 层②:字形谓词以
+     * app_font_cjk_20 cmap 判定,无字形 CJK 在 /save 即拒。 */
     mj_webconf_set_save_hook(settings_webconf_save);
     mj_webconf_set_on_nickname_saved(settings_webconf_saved);
+    mj_webconf_set_codepoint_predicate(demo_name_glyph_ok);
 
     s_queue = xQueueCreate(MJ_QUEUE_DEPTH, sizeof(mj_page_event_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
