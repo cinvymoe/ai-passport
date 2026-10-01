@@ -1048,6 +1048,7 @@ static void popup_adjust_show(const mj_adjust_t *a)
     lv_obj_t *mask = lv_obj_create(s_scr);
     lv_obj_align(mask, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_size(mask, MJ_SCREEN_W, MJ_SCREEN_H);
+    lv_obj_clear_flag(mask, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(mask, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(mask, MJ_OPA_MASK, 0);
     lv_obj_set_style_border_width(mask, 0, 0);
@@ -1055,13 +1056,15 @@ static void popup_adjust_show(const mj_adjust_t *a)
     s_ui.popup = mask;
 
     lv_obj_t *card = card_new(mask, MJ_MARGIN, 96, 216, 128, false, false);
+    /* 三行垂直以卡中心为锚(CENTER+偏移,与 chip/发送钮同一居中机制,
+     * 不依赖字行高度量——卡内 TOP_MID 手算 y 在真机上垂直偏移,同类缺陷) */
     /* 对端昵称行:T4/D6 换 CJK 字体(弹窗中文昵称原样渲染) */
-    lv_obj_t *name_lbl = label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 16, false);
+    lv_obj_t *name_lbl = label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_CENTER, 0, -48, false);
     lv_obj_set_style_text_font(name_lbl, &app_font_cjk_20, 0);
     adjust_delta_text(a->delta, buf, sizeof(buf));
-    label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 48, false);
+    label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_CENTER, 0, -16, false);
     adjust_score_text(a->score, buf, sizeof(buf));
-    label_new(card, buf, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 80, false);
+    label_new(card, buf, MJ_COL_TEXT, LV_ALIGN_CENTER, 0, 16, false);
 }
 
 static void popup_accept(void)
