@@ -144,6 +144,7 @@ static const char *MJ_TAG = "demo_mahjong";
 #define MJ_COMP_VALUE_X    (216 - MJ_COMP_VALUE_PAD_R - MJ_COMP_VALUE_W)
 #define MJ_COMP_TITLE_X    MJ_COMP_PAD_X
 #define MJ_COMP_TITLE_W    (MJ_COMP_VALUE_X - MJ_COMP_TITLE_X)   /* 104 */
+#define MJ_COMP_BAR_PAD_Y  6                  /* 选择竖条上下内缩(目检:需 padding,勿满高) */
 
 /* 文本像素宽上界(纯函数,宿主可测;app_font_20 实测标定):
  * CJK 全宽字形 advance 恒为 20px;ASCII 按字形分档取整上界
@@ -747,7 +748,7 @@ static void build_compute(void)
                                   216, MJ_ROW_H, false, true);
         lv_obj_t *bar = lv_obj_create(card);
         lv_obj_align(bar, LV_ALIGN_LEFT_MID, 0, 0); /* 与行文字同一垂直居中机制(目检:竖条未居中) */
-        lv_obj_set_size(bar, 4, MJ_ROW_H - 2 * MJ_BORDER_W);
+        lv_obj_set_size(bar, 4, MJ_ROW_H - 2 * MJ_COMP_BAR_PAD_Y);
         lv_obj_set_style_bg_color(bar, lv_color_hex(MJ_COL_CARD), 0);
         lv_obj_set_style_bg_opa(bar, MJ_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
