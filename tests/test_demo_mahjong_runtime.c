@@ -8,11 +8,48 @@
 // T4(W2)增补:R3 焦点迁移 / R2 电量指示断言需要可观察的对象态、重绘调用、
 // 文字色与可区分的对象句柄。mj_page_stubs.h 内相关函数为弱定义——经宏改名
 // 后由本文件强定义接管全部调用点(单 TU,改名后的弱定义随 --gc-sections 消除)。
-/* lv_label_set_text 在 demo_runtime.c 内为强定义;经宏改名后由本文件强定义接管
- * (单 TU,原名定义随 --gc-sections 消除),以记录"每对象文本"支撑 R6/R7/R8 文案断言。 */
-#define lv_label_set_text mjrt_dr_lv_label_set_text
+/* demo_runtime.c 自上游基线起为 demo 页面补齐了一批 LVGL 强定义桩;
+ * 本测试用 mj_page_stubs.h 的弱定义 + 本文件强定义接管同一批符号。
+ * 单 TU 内先改名 demo_runtime.c 的定义,避免同名重定义;改名后的副本
+ * 随 --gc-sections 消除。lv_label_set_text 仍由本文件强定义接管,
+ * 以记录"每对象文本"支撑 R6/R7/R8 文案断言。 */
+#define lv_label_set_text          mjrt_dr_lv_label_set_text
+#define lv_color_hex               mjrt_dr_lv_color_hex
+#define lv_obj_create              mjrt_dr_lv_obj_create
+#define lv_label_create            mjrt_dr_lv_label_create
+#define lv_obj_set_size            mjrt_dr_lv_obj_set_size
+#define lv_obj_set_width           mjrt_dr_lv_obj_set_width
+#define lv_obj_set_style_radius    mjrt_dr_lv_obj_set_style_radius
+#define lv_obj_set_style_bg_color  mjrt_dr_lv_obj_set_style_bg_color
+#define lv_obj_set_style_border_width mjrt_dr_lv_obj_set_style_border_width
+#define lv_obj_set_style_text_color mjrt_dr_lv_obj_set_style_text_color
+#define lv_obj_set_style_text_align mjrt_dr_lv_obj_set_style_text_align
+#define lv_obj_set_style_text_font mjrt_dr_lv_obj_set_style_text_font
+#define lv_obj_center              mjrt_dr_lv_obj_center
+#define lv_obj_align               mjrt_dr_lv_obj_align
+#define lv_obj_delete              mjrt_dr_lv_obj_delete
+#define lv_screen_load             mjrt_dr_lv_screen_load
+#define lv_timer_create            mjrt_dr_lv_timer_create
+#define lv_timer_delete            mjrt_dr_lv_timer_delete
 #include "demo_stubs/demo_runtime.c"
 #undef lv_label_set_text
+#undef lv_color_hex
+#undef lv_obj_create
+#undef lv_label_create
+#undef lv_obj_set_size
+#undef lv_obj_set_width
+#undef lv_obj_set_style_radius
+#undef lv_obj_set_style_bg_color
+#undef lv_obj_set_style_border_width
+#undef lv_obj_set_style_text_color
+#undef lv_obj_set_style_text_align
+#undef lv_obj_set_style_text_font
+#undef lv_obj_center
+#undef lv_obj_align
+#undef lv_obj_delete
+#undef lv_screen_load
+#undef lv_timer_create
+#undef lv_timer_delete
 
 #define lv_obj_create               mjrt_shadow_lv_obj_create
 #define lv_label_create             mjrt_shadow_lv_label_create
@@ -443,34 +480,32 @@ int main(void)
     char stored_name[MJ_NAME_MAX_BYTES + 1];
     unsigned sends_before;
 
-    /* ── 0) R5 布局常量:行高 ≥40px;行不重叠;五行/四行布局应付条与发送按钮均在 240×320 内 ── */
+    /* ── 0) 视觉稿几何(给分流程 2026-10):台账 (12,36) 216 宽,行高 40、合计 44;
+     *        五行/四行台账底不越发送钮 (12,286);发送钮贴底;值右缘+右三角不出卡 ── */
     assert(MJ_ROW_H >= 40);                                /* spec R5 行高下限 */
-    assert(MJ_ROW_STEP >= MJ_ROW_H);                       /* 行卡不重叠 */
-    assert(MJ_ROWS_Y + 4 * MJ_ROW_STEP + MJ_ROW_H <= MJ_PAY_Y); /* 五行末行 → 应付条 */
-    assert(MJ_ROWS_Y + 3 * MJ_ROW_STEP + MJ_ROW_H <= MJ_PAY_Y); /* 四行(番≥5 隐符行) */
-    assert(MJ_PAY_Y + MJ_PAY_H <= MJ_SEND_BTN_Y);          /* 应付条不压发送按钮 */
+    assert(MJ_LEDGER_Y + MJ_LEDGER_H(5) <= MJ_SEND_BTN_Y); /* 五行台账 246 高 */
+    assert(MJ_LEDGER_Y + MJ_LEDGER_H(4) <= MJ_SEND_BTN_Y); /* 四行(番≥5 隐符行) 206 高 */
     assert(MJ_SEND_BTN_Y + MJ_SEND_BTN_H <= MJ_SCREEN_H);  /* 发送按钮底边 ≤320 */
+    assert(MJ_VALUE_EDGE + MJ_CHEV_GAP + MJ_CHEV_W
+           <= MJ_LEDGER_X + MJ_LEDGER_W - MJ_BORDER_W);    /* 值右缘 x=200+三角在卡内 */
+    /* 标题点组(荣和·圆点·自摸)右端不侵入值列(值列最左 MJ_VALUE_X) */
+    assert(MJ_TITLE_X + 2 * mj_text_width_px(MJT_RON) + 2 * MJ_DOT_GAP + MJ_DOT_SIZE
+           <= MJ_VALUE_X);
 
-    /* ── 0b) R6 文本完整性:最长标题/值像素上界 ≤ 列宽(app_font_20 实测标定的
-     *        常量界);返回 chip/重置行文案不溢出;列宽之和 ≤ 卡宽 ── */
-    assert(MJ_COMP_TITLE_W + MJ_COMP_VALUE_W + 2 * MJ_COMP_PAD_X <= 216);
-    assert(mj_text_width_px(MJT_RON "/" MJT_TSUMO) == 88);   /* 最长标题:4 CJK + '/' */
+    /* ── 0b) R6 文本完整性:纯值(视觉稿去尖括号)与标题按 app_font_20
+     *        实测上界标定;返回 chip/重置行文案不溢出 ── */
+    assert(MJ_ROW_W == MJ_LEDGER_W - 2 * MJ_BORDER_W);
     assert(mj_text_width_px(MJT_OPP_PARENT) == 40);          /* 对方 */
     assert(mj_text_width_px(MJT_ME_PARENT) == 40);           /* 我方 */
-    assert(mj_text_width_px(MJT_HAN) <= MJ_COMP_TITLE_W);
-    assert(mj_text_width_px(MJT_FU) <= MJ_COMP_TITLE_W);
-    assert(mj_text_width_px(MJT_RON "/" MJT_TSUMO) <= MJ_COMP_TITLE_W);
-    assert(mj_text_width_px(MJT_OPP_PARENT) <= MJ_COMP_TITLE_W);
-    assert(mj_text_width_px(MJT_ME_PARENT) <= MJ_COMP_TITLE_W);
-    assert(mj_text_width_px("< " MJT_RON " >") <= MJ_COMP_VALUE_W);  /* 最长值 74px */
-    assert(mj_text_width_px("< " MJT_TSUMO " >") <= MJ_COMP_VALUE_W);
-    assert(mj_text_width_px("< 110 >") <= MJ_COMP_VALUE_W);          /* 最长数值 70px */
-    assert(mj_text_width_px("< " MJT_PARENT " >") <= MJ_COMP_VALUE_W);
-    assert(mj_text_width_px("< " MJT_CHILD " >") <= MJ_COMP_VALUE_W);
-    assert(mj_text_width_px(MJT_BACK) <= MJ_BACK_BTN_W - 2);         /* R8:返回 chip 内不溢出 */
-    assert(mj_text_width_px(MJT_RESET_TO) == 100);                   /* R5:重置30000 上界 */
+    assert(mj_text_width_px(MJT_RON) <= MJ_VALUE_W);         /* 值:荣和 40px */
+    assert(mj_text_width_px(MJT_TSUMO) <= MJ_VALUE_W);       /* 值:自摸 */
+    assert(mj_text_width_px("110") <= MJ_VALUE_W);           /* 值:最长数值 36px */
+    assert(mj_text_width_px(MJT_PARENT) <= MJ_VALUE_W);
+    assert(mj_text_width_px(MJT_CHILD) <= MJ_VALUE_W);
+    assert(mj_text_width_px(MJT_BACK) <= MJ_BACK_BTN_W - 2); /* R8:返回 chip 内不溢出 */
+    assert(mj_text_width_px(MJT_RESET_TO) == 100);           /* R5:重置30000 上界 */
     assert(mj_text_width_px(MJT_RESET) + mj_text_width_px(MJT_RESET_TO)
-           + 2 * MJ_COMP_PAD_X + 8 <= 214);                          /* R5:重置行标题+值不溢出 */
+           + 2 * MJ_COMP_PAD_X + 8 <= 214);                  /* R5:重置行标题+值不溢出 */
 
     /* ── 1) 生命周期:enter/start/stop/exit 后句柄全归零;重复 start/stop 幂等 ── */
     nvs_stub_reset();

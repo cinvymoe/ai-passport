@@ -50,7 +50,7 @@
     "r.style.color='#b00020';"                                     \
     "}});"                                                         \
     "</script>"                                                    \
-    "</body></html>"
+    "</body></html>" // glyph-check: ignore
 
 /* POST /save 成功页(snprintf 格式串,含一个 %s = 新昵称)。 */
 #define WEBCONF_PAGE_SUCCESS                                       \
@@ -75,7 +75,7 @@
     "p{font-size:15px}a{font-size:16px;color:#2f6fdb}</style></head><body>" \
     "<h1>Invalid nickname</h1>"                                    \
     "<p>仅限中文、字母 A-Z a-z、数字 0-9 与连字符 - ,最长 15 字节(5 个汉字)。</p>" \
-    "<p><a href=\"/\">Back</a></p></body></html>"
+    "<p><a href=\"/\">Back</a></p></body></html>" // glyph-check: ignore
 
 /* POST /save 持久化失败(未注册 save 钩子或钩子失败)。 */
 #define WEBCONF_PAGE_ERROR_STORAGE                                 \

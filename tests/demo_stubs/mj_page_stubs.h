@@ -188,3 +188,46 @@ __attribute__((weak)) lv_timer_t *lv_timer_create(void (*callback)(lv_timer_t *)
     return &test_lv_sentinel_timer;
 }
 __attribute__((weak)) void lv_timer_delete(lv_timer_t *timer) { (void)timer; }
+
+/* ---- 视觉稿 2026-10(给分流程)新增图元面:lv_line 线段、裸容器 pad 清零、
+ * ---- 行隐藏 flag。宿主一律惰性记录,不参与断言。 ---- */
+#define LV_OBJ_FLAG_HIDDEN (1u << 0)   /* 与本仓 LVGL 9.5 位定义一致 */
+#define LV_OPA_TRANSP 0
+
+typedef struct { int32_t x; int32_t y; } lv_point_precise_t;
+
+__attribute__((weak)) lv_obj_t *lv_line_create(lv_obj_t *parent)
+{
+    (void)parent;
+    return &test_lv_sentinel_object;
+}
+__attribute__((weak)) void lv_line_set_points(lv_obj_t *obj,
+                                              const lv_point_precise_t points[],
+                                              uint32_t num)
+{
+    (void)obj; (void)points; (void)num;
+}
+__attribute__((weak)) void lv_obj_set_style_line_color(lv_obj_t *object, uint32_t color,
+                                                       int selector)
+{
+    (void)object; (void)color; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_line_width(lv_obj_t *object, int width,
+                                                       int selector)
+{
+    (void)object; (void)width; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_line_rounded(lv_obj_t *object, int rounded,
+                                                         int selector)
+{
+    (void)object; (void)rounded; (void)selector;
+}
+__attribute__((weak)) void lv_obj_set_style_pad_all(lv_obj_t *object, int pad,
+                                                    int selector)
+{
+    (void)object; (void)pad; (void)selector;
+}
+__attribute__((weak)) void lv_obj_add_flag(lv_obj_t *obj, unsigned flag)
+{
+    (void)obj; (void)flag;
+}

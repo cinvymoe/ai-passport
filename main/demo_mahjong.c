@@ -4,7 +4,8 @@
 // 深色牌桌风独立 UI(240×320),不复用 demo 测试菜单的视觉壳。
 // 状态机:HOME / COMPUTE / SENDING(等待·取消·成功·超时)/ 接收弹窗 / ADJUST / SETTINGS。
 // 子页页头统一(R8):左上 返回 chip 64×28(焦点首位)+ 页标题右对齐;
-// 给分页列宽按 app_font_20 像素上界标定(R6,宿主断言守护)。
+// 给分页为一张台账卡(视觉稿 2026-10:行高 40、合计 44、值右缘钉 x=200,
+// 焦点行三层叠加,宿主断言守护像素上界)。
 //
 // 线程模型(契约):
 //   - 按键回调(demo_mahjong_key,main 输入任务上下文)仅入队;
@@ -95,12 +96,16 @@ static const char *MJ_TAG = "demo_mahjong";
 #define MJ_RADIUS       8
 #define MJ_BORDER_W     1
 #define MJ_BTN_H        44
-/* COMPUTE 表格(spec R5):行高 ≥40px;五行 34..250,应付条 254..282,发送 286..320 贴底 */
-#define MJ_ROW_H        40                    /* ≥40(spec R5);行内 24px 字行高上下各 8px */
-#define MJ_ROW_STEP     (MJ_ROW_H + 4)        /* 行卡 40 + 间距 4 */
-#define MJ_ROWS_Y       34                    /* COMPUTE 首行 y(标题 8+24 之下) */
-#define MJ_PAY_Y        254                   /* COMPUTE 应付条 y(254..282) */
-#define MJ_PAY_H        28                    /* 应付条高(28px 容纳 24px 字) */
+/* COMPUTE 台账卡(视觉稿 2026-10 给分流程):五张散卡+独立应付条收进一张
+ * 216 宽整卡 (12,36);参数行高 40、合计行高 44,卡高 = 上下边框 2 + 可见行×40 + 44
+ * (五行 246,番≥5 隐符行 206);发送钮 (12,286) 216×34 不变。 */
+#define MJ_LEDGER_X     MJ_MARGIN
+#define MJ_LEDGER_Y     36                    /* 台账卡顶(页头 4..32 之下) */
+#define MJ_LEDGER_W     216
+#define MJ_ROW_H        40                    /* 参数行高 */
+#define MJ_SUM_H        44                    /* 合计行高 */
+#define MJ_LEDGER_H(rows) (2 * MJ_BORDER_W + (rows) * MJ_ROW_H + MJ_SUM_H)
+#define MJ_ROW_W        (MJ_LEDGER_W - 2 * MJ_BORDER_W)   /* 214 卡内容宽 */
 #define MJ_SEND_BTN_Y   286                   /* COMPUTE 发送按钮 y(286+34=320 贴底) */
 #define MJ_SEND_BTN_H   34
 /* HOME 信息层级(spec R4):标题/电量行 → 昵称醒目位 → 分数主视觉 → 三菜单项 */
@@ -135,16 +140,35 @@ static const char *MJ_TAG = "demo_mahjong";
 #define MJ_BACK_BTN_Y      4                  /* chip 4..32;页标题与之垂直居中对齐 */
 #define MJ_HEADER_TITLE_Y  6
 
-/* COMPUTE 行内列布局(R6/D1):标题左对齐、值列卡片内右对齐(由卡宽+内边距推出,
- * 不再钉死 x=122)。最长标题 荣和/自摸 像素上界 88px、最长值 < 荣和 > 上界 74px,
- * 列宽余量由宿主断言守护(mj_text_width_px ≤ 列宽)。 */
-#define MJ_COMP_PAD_X      10                 /* 行卡内左内边距 */
-#define MJ_COMP_VALUE_PAD_R 18                /* 值列右内边距(目检:值贴右卡边,左移 8px) */
-#define MJ_COMP_VALUE_W    84                 /* 值列宽(≥74 上界 + 余量) */
-#define MJ_COMP_VALUE_X    (216 - MJ_COMP_VALUE_PAD_R - MJ_COMP_VALUE_W)
-#define MJ_COMP_TITLE_X    MJ_COMP_PAD_X
-#define MJ_COMP_TITLE_W    (MJ_COMP_VALUE_X - MJ_COMP_TITLE_X)   /* 104 */
-#define MJ_COMP_BAR_PAD_Y  6                  /* 选择竖条上下内缩(目检:需 padding,勿满高) */
+/* COMPUTE 行内布局(视觉稿 01/02):标题左 14;值 20px 右对齐、右缘钉在屏幕
+ * x=200(浏览/聚焦/调值切换不跳动);值两侧 6×10 实心小三角距值 8,仅焦点行可见。
+ * 行间分隔线 1px 左右内缩 14;合计行上方贯通线全宽。焦点行三层叠加:亮底 +
+ * 上下 1px 金内边线 + 左竖条 4×24(行内 (3,8) 圆角 2)。
+ * 最长标题点组(荣和·圆点·自摸)右端 x=110,值列最左 x=139,不冲突(宿主断言)。 */
+#define MJ_SEP_N        (MJR_COUNT - 1)       /* 行间分隔线上限(五行 4 条) */
+#define MJ_SEP_X        14
+#define MJ_SEP_W        (MJ_ROW_W - 2 * MJ_SEP_X)              /* 186 */
+#define MJ_TITLE_X      14
+#define MJ_DOT_SIZE     4                     /* 和了行圆点(视觉稿 .dot) */
+#define MJ_DOT_GAP      6
+#define MJ_VALUE_EDGE   200                   /* 值文本右缘(屏幕 x) */
+#define MJ_VALUE_R_OFF  (MJ_LEDGER_X + MJ_BORDER_W + MJ_ROW_W - MJ_VALUE_EDGE) /* 27 */
+#define MJ_VALUE_W      48                    /* 值列固定宽(荣和 40 + 余量) */
+#define MJ_VALUE_X      (MJ_ROW_W - MJ_VALUE_R_OFF - MJ_VALUE_W)               /* 139 */
+#define MJ_CHEV_W       6                     /* 小三角 6×10(闭合折线 3 宽画实心) */
+#define MJ_CHEV_H       10
+#define MJ_CHEV_GAP     8                     /* 距值 8px */
+#define MJ_CHEV_L_X     (MJ_ROW_W - MJ_VALUE_R_OFF - MJ_CHEV_GAP - MJ_CHEV_W)  /* 173 */
+#define MJ_CHEV_R_X     (MJ_ROW_W - MJ_VALUE_R_OFF + MJ_CHEV_GAP)              /* 195 */
+#define MJ_CHEV_Y       ((MJ_ROW_H - MJ_CHEV_H) / 2)                           /* 15 */
+#define MJ_FBAR_X       3                     /* 焦点左竖条(行内坐标) */
+#define MJ_FBAR_Y       8
+#define MJ_FBAR_W       4
+#define MJ_FBAR_H       24
+#define MJ_SUM_AMT_W    176                   /* 合计金额列宽(40px 数字+分) */
+/* SETTINGS 重置行沿用:值列右内边距与左内边距上界(宿主断言守护) */
+#define MJ_COMP_VALUE_PAD_R 18
+#define MJ_COMP_PAD_X       10
 
 /* 文本像素宽上界(纯函数,宿主可测;app_font_20 实测标定):
  * CJK 全宽字形 advance 恒为 20px;ASCII 按字形分档取整上界
@@ -248,15 +272,27 @@ static struct {
     lv_obj_t *home_name;
     lv_obj_t *home_batt;              /* 右上角电量百分比(R2) */
     /* COMPUTE */
-    lv_obj_t *comp_card[MJR_COUNT];
-    lv_obj_t *comp_bar[MJR_COUNT];    /* 选中行金色左边条 4px */
+    lv_obj_t *comp_ledger;            /* 台账卡(参数行+合计行的公共父对象) */
+    lv_obj_t *comp_row[MJR_COUNT];    /* 参数行容器(台账卡子对象,符行隐藏用 flag) */
+    lv_obj_t *comp_title[MJR_COUNT];  /* 行标题(和了行=「荣和」label) */
+    lv_obj_t *comp_tsumo;             /* 和了行「自摸」label(与荣和以圆点相隔) */
+    lv_obj_t *comp_dot;               /* 和了行 4px 圆点(焦点提亮) */
+    lv_obj_t *comp_sep[MJR_COUNT - 1];/* 行间分隔线(左右内缩 14) */
+    lv_obj_t *comp_sep_full;          /* 合计行上方贯通分隔线 */
+    lv_obj_t *comp_fline_top;         /* 焦点行上金线(首行时压台账上边框避免双线) */
+    lv_obj_t *comp_fline_bot;         /* 焦点行下金线 */
+    lv_obj_t *comp_sum;               /* 合计行容器(应付标题+金额) */
+    lv_obj_t *comp_bar[MJR_COUNT];    /* 焦点行左侧金竖条 4×24 */
     lv_obj_t *comp_value[MJR_COUNT];
+    lv_obj_t *comp_chev_l[MJR_COUNT]; /* 值左小三角 ◀(仅焦点行可见) */
+    lv_obj_t *comp_chev_r[MJR_COUNT]; /* 值右小三角 ▶ */
     lv_obj_t *comp_send;
-    lv_obj_t *comp_pay;
+    lv_obj_t *comp_pay;               /* 合计行金额(数字+分,40px) */
     lv_obj_t *comp_back;              /* 左上返回 chip(R8 统一组件) */
     /* SENDING */
     lv_obj_t *send_amount;
     lv_obj_t *send_bar[3];
+    lv_obj_t *send_mark[2];           /* 结果图形:绿勾/红叉(两段圆角线段) */
     lv_obj_t *send_wait;
     lv_obj_t *send_closer;
     lv_obj_t *send_result;
@@ -413,6 +449,52 @@ static lv_obj_t *label_new(lv_obj_t *parent, const char *txt, uint32_t color,
     if (align >= 0) lv_obj_align(l, align, x, y);
     if (txt) lv_label_set_text(l, txt);
     return l;
+}
+
+/* 图元点集(lv_line 闭合折线/双线段;点相对对象原点):
+ * 小三角 6×10,3 宽圆头闭合折线画出实心观感(视觉稿 .chev);
+ * 绿勾/红叉两段 4 宽圆头线段,建在屏根 (0,0),点即屏幕坐标(视觉稿 05/06)。 */
+static const lv_point_precise_t MJ_PTS_CHEV_L[] = {
+    { MJ_CHEV_W, 0 }, { MJ_CHEV_W, MJ_CHEV_H }, { 0, MJ_CHEV_H / 2 }, { MJ_CHEV_W, 0 },
+};
+static const lv_point_precise_t MJ_PTS_CHEV_R[] = {
+    { 0, 0 }, { 0, MJ_CHEV_H }, { MJ_CHEV_W, MJ_CHEV_H / 2 }, { 0, 0 },
+};
+static const lv_point_precise_t MJ_PTS_CHECK_A[] = { { 108, 132 }, { 115, 139 } };
+static const lv_point_precise_t MJ_PTS_CHECK_B[] = { { 115, 139 }, { 132, 125 } };
+static const lv_point_precise_t MJ_PTS_CROSS_A[] = { { 107, 127 }, { 133, 153 } };
+static const lv_point_precise_t MJ_PTS_CROSS_B[] = { { 133, 127 }, { 107, 153 } };
+#define MJ_PTS_CHEV_N   4                     /* 小三角闭合折线点数 */
+#define MJ_PTS_STROKE_N 2                     /* 勾/叉单笔线段点数 */
+
+/* 线段图元(小三角/勾/叉):点集外置( LVGL 不拷贝),锚点=点集 bbox 左上角 */
+static lv_obj_t *line_new(lv_obj_t *parent, const lv_point_precise_t *pts, uint32_t n,
+                          int x, int y, uint32_t color, int width)
+{
+    lv_obj_t *l = lv_line_create(parent);
+    lv_line_set_points(l, pts, n);
+    lv_obj_set_style_line_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_line_width(l, width, 0);
+    lv_obj_set_style_line_rounded(l, 1, 0);
+    lv_obj_align(l, LV_ALIGN_TOP_LEFT, x, y);
+    return l;
+}
+
+/* 裸容器(主题默认样式免疫):视觉稿绝对坐标布局的前提是脱离默认主题的
+ * pad/边框/底色——统一在此清零;选中高亮等由调用方/comp_refresh 再覆盖。 */
+static lv_obj_t *box_new(lv_obj_t *parent, int x, int y, int w, int h,
+                         uint32_t bg, uint8_t opa)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_align(o, LV_ALIGN_TOP_LEFT, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_radius(o, 0, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(o, opa, 0);
+    return o;
 }
 
 /* 统一子页页头(R8/D2 单一返回组件):左上 返回 chip(64×28,T4 卡片/焦点语言,
@@ -642,47 +724,75 @@ static uint8_t comp_slot_of(uint8_t logical)
 
 static const char *comp_row_title(uint8_t logical)
 {
-    /* 行标签只用冻结常量;'/' 为 ASCII 分隔符(和了行无专用常量) */
+    /* 行标签只用冻结常量;和了行不走本表(标题由「荣和+圆点+自摸」拼成,
+     * 视觉稿:单一字重下斜杠显脏,改 4px 圆点分隔) */
     switch (logical) {
     case MJR_HAN: return MJT_HAN;
     case MJR_FU:  return MJT_FU;
-    case MJR_WIN: return MJT_RON "/" MJT_TSUMO;
     case MJR_OPP: return MJT_OPP_PARENT;
-    default:      return MJT_ME_PARENT;
+    case MJR_ME:  return MJT_ME_PARENT;
+    default:      return MJT_RON;
     }
 }
 
 static void comp_value_text(uint8_t logical, char *buf, size_t cap)
 {
+    /* 视觉稿:可编辑值去尖括号,只留纯值;两侧改 6×10 小三角(仅焦点行) */
     switch (logical) {
-    case MJR_HAN: snprintf(buf, cap, "< %u >", (unsigned)s_han); break;
-    case MJR_FU:  snprintf(buf, cap, "< %u >", (unsigned)s_fu); break;
-    case MJR_WIN: snprintf(buf, cap, "< %s >", s_win == MJ_WIN_RON ? MJT_RON : MJT_TSUMO); break;
-    case MJR_OPP: snprintf(buf, cap, "< %s >", s_opp_parent ? MJT_PARENT : MJT_CHILD); break;
-    default:      snprintf(buf, cap, "< %s >", s_me_parent ? MJT_PARENT : MJT_CHILD); break;
+    case MJR_HAN: snprintf(buf, cap, "%u", (unsigned)s_han); break;
+    case MJR_FU:  snprintf(buf, cap, "%u", (unsigned)s_fu); break;
+    case MJR_WIN: snprintf(buf, cap, "%s", s_win == MJ_WIN_RON ? MJT_RON : MJT_TSUMO); break;
+    case MJR_OPP: snprintf(buf, cap, "%s", s_opp_parent ? MJT_PARENT : MJT_CHILD); break;
+    default:      snprintf(buf, cap, "%s", s_me_parent ? MJT_PARENT : MJT_CHILD); break;
     }
 }
 
-/* 行序重建 + 焦点表 + 选中条/值色/应付刷新(持锁调用)
- * 焦点序列(R6/R8):0=返回 chip,1..s_comp_rows=可见选择行,末位=发送按钮。 */
+/* 焦点槽位 → 逻辑行(comp_key 与呼吸回调共用);无行返回 MJR_COUNT */
+static uint8_t comp_logical_of_focus(void)
+{
+    uint8_t logical = MJR_COUNT;
+    if (s_focus_idx >= 1 && s_focus_idx <= (int)s_comp_rows) {
+        for (uint8_t l = 0; l < MJR_COUNT; l++) {
+            if (comp_slot_of(l) == (uint8_t)(s_focus_idx - 1)) logical = l;
+        }
+    }
+    return logical;
+}
+
+/* 行序重建 + 焦点表 + 焦点三层视觉/值/应付刷新(持锁调用)
+ * 焦点序列(R6/R8):0=返回 chip,1..s_comp_rows=可见行,末位=发送按钮。
+ * 行不再是独立 focusable 卡:选中观感(亮底/上下金线/左竖条/标题提亮/小三角)
+ * 全部由本函数手工绘制,LV_STATE_FOCUSED 样式只落在返回 chip 与发送钮上。 */
 static void comp_refresh(void)
 {
     bool on_send = (s_focus_idx == (int)s_comp_rows + 1);
 
-    /* 重建焦点表:返回 chip 首位,可见行按槽位序,发送按钮末位(符行显隐随番变化) */
+    /* 台账几何随可见行数收缩;分隔线/合计行随之上移,发送钮位置不动 */
+    lv_obj_set_size(s_ui.comp_ledger, MJ_LEDGER_W, MJ_LEDGER_H(s_comp_rows));
+    for (int i = 0; i < MJ_SEP_N; i++) {
+        if (i < (int)s_comp_rows - 1) {
+            lv_obj_clear_flag(s_ui.comp_sep[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_align(s_ui.comp_sep[i], LV_ALIGN_TOP_LEFT,
+                         MJ_SEP_X, (i + 1) * MJ_ROW_H);
+        } else {
+            lv_obj_add_flag(s_ui.comp_sep[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    lv_obj_align(s_ui.comp_sep_full, LV_ALIGN_TOP_LEFT, 0, s_comp_rows * MJ_ROW_H);
+    lv_obj_align(s_ui.comp_sum, LV_ALIGN_TOP_LEFT, 0, s_comp_rows * MJ_ROW_H);
+
+    /* 重建焦点表:返回 chip 首位,可见行按槽位序,发送按钮末位(符行随番显隐) */
     lv_obj_t *focus[MJ_FOCUS_MAX];
     focus[0] = s_ui.comp_back;
     for (uint8_t logical = 0; logical < MJR_COUNT; logical++) {
         uint8_t slot = comp_slot_of(logical);
         if (slot >= s_comp_rows) {
-            /* 隐藏行移出屏外(父屏裁剪) */
-            lv_obj_align(s_ui.comp_card[logical], LV_ALIGN_TOP_LEFT, MJ_MARGIN,
-                         MJ_SCREEN_H + 40);
+            lv_obj_add_flag(s_ui.comp_row[logical], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
-        lv_obj_align(s_ui.comp_card[logical], LV_ALIGN_TOP_LEFT, MJ_MARGIN,
-                     MJ_ROWS_Y + slot * MJ_ROW_STEP);
-        focus[slot + 1] = s_ui.comp_card[logical];
+        lv_obj_clear_flag(s_ui.comp_row[logical], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(s_ui.comp_row[logical], LV_ALIGN_TOP_LEFT, 0, slot * MJ_ROW_H);
+        focus[slot + 1] = s_ui.comp_row[logical];
     }
     focus[s_comp_rows + 1] = s_ui.comp_send;
     s_focus_cnt = (int)s_comp_rows + 2;
@@ -692,17 +802,88 @@ static void comp_refresh(void)
         uint8_t slot = comp_slot_of(logical);
         if (slot >= s_comp_rows) continue;
         bool selected = ((int)slot + 1 == s_focus_idx) && !on_send;
+        bool gold = selected && s_value_mode;
+
+        /* 焦点层一/三:亮底 + 左竖条;上下金线在行外统一绘制(见下) */
+        lv_obj_set_style_bg_color(s_ui.comp_row[logical], lv_color_hex(
+                                      selected ? MJ_COL_CARD_HI : MJ_COL_CARD), 0);
+        lv_obj_set_style_bg_opa(s_ui.comp_row[logical],
+                                selected ? MJ_OPA_COVER : LV_OPA_TRANSP, 0);
         lv_obj_set_style_bg_color(s_ui.comp_bar[logical], lv_color_hex(
                                       selected ? MJ_COL_GOLD : MJ_COL_CARD), 0);
 
+        /* 焦点层四:标题提亮(和了行圆点同步) */
+        uint32_t title_col = selected ? MJ_COL_TEXT : MJ_COL_DIM;
+        lv_obj_set_style_text_color(s_ui.comp_title[logical],
+                                    lv_color_hex(title_col), 0);
+        if (logical == MJR_WIN) {
+            lv_obj_set_style_text_color(s_ui.comp_tsumo, lv_color_hex(title_col), 0);
+            lv_obj_set_style_bg_color(s_ui.comp_dot, lv_color_hex(title_col), 0);
+        }
+
+        /* 值与小三角:调值态同变金并呼吸;三角仅焦点行可见(隐藏亦占位:
+         * 值右缘钉死 x=200,切换不跳动) */
         char buf[24];
         comp_value_text(logical, buf, sizeof(buf));
         lv_label_set_text(s_ui.comp_value[logical], buf);
-        lv_obj_set_style_text_color(s_ui.comp_value[logical], lv_color_hex(
-                                        (selected && s_value_mode) ? MJ_COL_GOLD
-                                                                   : MJ_COL_TEXT), 0);
+        lv_obj_set_style_text_color(s_ui.comp_value[logical],
+                                    lv_color_hex(gold ? MJ_COL_GOLD : MJ_COL_TEXT), 0);
+        /* 左三角贴文本左缘:文本右对齐、右缘钉死 x=200,左缘随字宽浮动;
+         * 三角距文本左缘 8px(视觉稿 flex 贴排,非固定槽位——目检:固定
+         * 槽位会在宽文本(荣和/自摸)时压字) */
+        lv_obj_align(s_ui.comp_chev_l[logical], LV_ALIGN_TOP_LEFT,
+                     MJ_VALUE_X + MJ_VALUE_W - mj_text_width_px(buf)
+                         - MJ_CHEV_GAP - MJ_CHEV_W,
+                     MJ_CHEV_Y);
+        if (selected) {
+            uint32_t chev_col = gold ? MJ_COL_GOLD : MJ_COL_DIM;
+            lv_obj_set_style_line_color(s_ui.comp_chev_l[logical],
+                                        lv_color_hex(chev_col), 0);
+            lv_obj_set_style_line_color(s_ui.comp_chev_r[logical],
+                                        lv_color_hex(chev_col), 0);
+            if (!gold) { /* 退回浏览态:终止呼吸相位,恢复不透明 */
+                lv_obj_set_style_opa(s_ui.comp_chev_l[logical], MJ_OPA_COVER, 0);
+                lv_obj_set_style_opa(s_ui.comp_chev_r[logical], MJ_OPA_COVER, 0);
+            }
+            lv_obj_clear_flag(s_ui.comp_chev_l[logical], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_ui.comp_chev_r[logical], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_ui.comp_chev_l[logical], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_ui.comp_chev_r[logical], LV_OBJ_FLAG_HIDDEN);
+        }
     }
     focus_apply();
+
+    /* 焦点层二:上下 1px 金内边线。焦点在首行时上金线并入台账上边框
+     * (压在边框上绘制,.ledger.f1 规则,避免双线);焦点离开即隐藏复原。 */
+    uint8_t fslot = 0xFF;
+    if (!on_send && s_focus_idx >= 1 && s_focus_idx <= (int)s_comp_rows) {
+        fslot = (uint8_t)(s_focus_idx - 1);
+    }
+    if (fslot != 0xFF) {
+        if (fslot == 0) {
+            lv_obj_set_size(s_ui.comp_fline_top, MJ_LEDGER_W - 12, 1);
+            lv_obj_align(s_ui.comp_fline_top, LV_ALIGN_TOP_LEFT, 6, -1);
+        } else {
+            lv_obj_set_size(s_ui.comp_fline_top, MJ_ROW_W, 1);
+            lv_obj_align(s_ui.comp_fline_top, LV_ALIGN_TOP_LEFT, 0, fslot * MJ_ROW_H);
+        }
+        lv_obj_clear_flag(s_ui.comp_fline_top, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_size(s_ui.comp_fline_bot, MJ_ROW_W, 1);
+        lv_obj_align(s_ui.comp_fline_bot, LV_ALIGN_TOP_LEFT,
+                     0, fslot * MJ_ROW_H + MJ_ROW_H - 1);
+        lv_obj_clear_flag(s_ui.comp_fline_bot, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_ui.comp_fline_top, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ui.comp_fline_bot, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    /* 呼吸定时器随调值态启停(创建/回收均在持锁区;timers_delete_all 兜底) */
+    if (s_value_mode && !s_t_breathe) {
+        s_t_breathe = lv_timer_create(cb_breathe_tick, 300, NULL);
+    } else if (!s_value_mode && s_t_breathe) {
+        timer_kill(&s_t_breathe);
+    }
 
     const mj_score_input_t in = {
         .han = s_han,
@@ -713,10 +894,10 @@ static void comp_refresh(void)
     };
     int32_t pay = mj_payment(&in);
     if (s_ui.comp_pay) {
-        if (pay < 0) lv_label_set_text(s_ui.comp_pay, "--");
+        if (pay < 0) lv_label_set_text(s_ui.comp_pay, "--"); /* 40px 字体含 '-' */
         else {
             char buf[16];
-            snprintf(buf, sizeof(buf), "%ld", (long)pay);
+            snprintf(buf, sizeof(buf), "%ld%s", (long)pay, MJT_SCORE_UNIT);
             lv_label_set_text(s_ui.comp_pay, buf);
         }
     }
@@ -743,44 +924,89 @@ static void build_compute(void)
     s_comp_rows = (s_han >= 5) ? 4 : 5; /* 符行显隐随当前模型(取消回页保留选择) */
     s_focus_idx = 1;                    /* 焦点:0=返回 chip,1..行,末位=发送 */
 
-    for (uint8_t logical = 0; logical < MJR_COUNT; logical++) {
-        lv_obj_t *card = card_new(s_scr, MJ_MARGIN, MJ_ROWS_Y + logical * MJ_ROW_STEP,
-                                  216, MJ_ROW_H, false, true);
-        lv_obj_t *bar = lv_obj_create(card);
-        lv_obj_align(bar, LV_ALIGN_LEFT_MID, 0, 0); /* 与行文字同一垂直居中机制(目检:竖条未居中) */
-        lv_obj_set_size(bar, 4, MJ_ROW_H - 2 * MJ_COMP_BAR_PAD_Y);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(MJ_COL_CARD), 0);
-        lv_obj_set_style_bg_opa(bar, MJ_OPA_COVER, 0);
-        lv_obj_set_style_border_width(bar, 0, 0);
-        lv_obj_set_style_radius(bar, 0, 0);
+    /* 台账卡:216 宽整卡,行/分隔线/合计行全部为其子对象;pad 清零,
+     * 子对象按视觉稿绝对坐标布局(默认主题 pad 会整体推移)。 */
+    s_ui.comp_ledger = card_new(s_scr, MJ_LEDGER_X, MJ_LEDGER_Y, MJ_LEDGER_W,
+                                MJ_LEDGER_H(s_comp_rows), false, false);
+    lv_obj_set_style_pad_all(s_ui.comp_ledger, 0, 0);
 
-        /* R6/D1:标题左对齐(列宽 MJ_COMP_TITLE_W,最长 荣和/自摸 上界 88px);
-         * 值列卡片内右对齐(x 由卡宽-内边距推出,不再钉死 122);
-         * 垂直统一 LV_ALIGN_LEFT_MID 自居中——与字体 line_height/base_line 度量脱钩
-         * (手算 y=8 在真机上压卡片下沿,居中元素 chip/发送钮不受影响,故对齐到同一模式) */
-        label_new(card, comp_row_title(logical), MJ_COL_DIM,
-                  LV_ALIGN_LEFT_MID, MJ_COMP_TITLE_X, 0, false);
-        lv_obj_t *val = label_new(card, "", MJ_COL_TEXT,
-                                  LV_ALIGN_LEFT_MID, MJ_COMP_VALUE_X, 0, false);
-        lv_obj_set_width(val, MJ_COMP_VALUE_W);
+    /* 行间分隔线(左右内缩 14)与合计行上方贯通线:先建,焦点行亮底可压其上 */
+    for (int i = 0; i < MJ_SEP_N; i++) {
+        s_ui.comp_sep[i] = box_new(s_ui.comp_ledger, MJ_SEP_X, (i + 1) * MJ_ROW_H,
+                                   MJ_SEP_W, 1, MJ_COL_BORDER, MJ_OPA_COVER);
+    }
+    s_ui.comp_sep_full = box_new(s_ui.comp_ledger, 0, s_comp_rows * MJ_ROW_H,
+                                 MJ_ROW_W, 1, MJ_COL_BORDER, MJ_OPA_COVER);
+
+    for (uint8_t logical = 0; logical < MJR_COUNT; logical++) {
+        /* 行容器:透明底,选中时由 comp_refresh 点亮 CARD_HI */
+        lv_obj_t *row = box_new(s_ui.comp_ledger, 0, logical * MJ_ROW_H,
+                                MJ_ROW_W, MJ_ROW_H, MJ_COL_CARD, LV_OPA_TRANSP);
+        s_ui.comp_row[logical] = row;
+
+        /* 焦点左竖条 4×24(行内 (3,8) 圆角 2),非焦点行以卡底色隐身 */
+        lv_obj_t *bar = box_new(row, MJ_FBAR_X, MJ_FBAR_Y, MJ_FBAR_W, MJ_FBAR_H,
+                                MJ_COL_CARD, MJ_OPA_COVER);
+        lv_obj_set_style_radius(bar, 2, 0);
+        s_ui.comp_bar[logical] = bar;
+
+        /* 标题 20px 弱色左 14 垂直居中;和了行拆「荣和」+4px 圆点+「自摸」 */
+        if (logical == MJR_WIN) {
+            s_ui.comp_title[logical] = label_new(row, MJT_RON, MJ_COL_DIM,
+                                                 LV_ALIGN_LEFT_MID, MJ_TITLE_X, 0, false);
+            int dot_x = MJ_TITLE_X + mj_text_width_px(MJT_RON) + MJ_DOT_GAP;
+            lv_obj_t *dot = box_new(row, dot_x, (MJ_ROW_H - MJ_DOT_SIZE) / 2,
+                                    MJ_DOT_SIZE, MJ_DOT_SIZE, MJ_COL_DIM, MJ_OPA_COVER);
+            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+            s_ui.comp_dot = dot;
+            s_ui.comp_tsumo = label_new(row, MJT_TSUMO, MJ_COL_DIM, LV_ALIGN_LEFT_MID,
+                                        dot_x + MJ_DOT_SIZE + MJ_DOT_GAP, 0, false);
+        } else {
+            s_ui.comp_title[logical] = label_new(row, comp_row_title(logical), MJ_COL_DIM,
+                                                 LV_ALIGN_LEFT_MID, MJ_TITLE_X, 0, false);
+        }
+
+        /* 值 20px 固定宽右对齐,右缘恒在屏幕 x=200(视觉稿;切换不跳动) */
+        lv_obj_t *val = label_new(row, "", MJ_COL_TEXT,
+                                  LV_ALIGN_LEFT_MID, MJ_VALUE_X, 0, false);
+        lv_obj_set_width(val, MJ_VALUE_W);
         lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
         s_ui.comp_value[logical] = val;
-        s_ui.comp_card[logical] = card;
-        s_ui.comp_bar[logical] = bar;
+
+        /* 6×10 实心小三角 ◀▶(闭合折线 3 宽圆头),仅焦点行可见 */
+        s_ui.comp_chev_l[logical] = line_new(row, MJ_PTS_CHEV_L, MJ_PTS_CHEV_N,
+                                             MJ_CHEV_L_X, MJ_CHEV_Y, MJ_COL_DIM, 3);
+        s_ui.comp_chev_r[logical] = line_new(row, MJ_PTS_CHEV_R, MJ_PTS_CHEV_N,
+                                             MJ_CHEV_R_X, MJ_CHEV_Y, MJ_COL_DIM, 3);
+        lv_obj_add_flag(s_ui.comp_chev_l[logical], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ui.comp_chev_r[logical], LV_OBJ_FLAG_HIDDEN);
     }
 
-    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, MJ_SEND_BTN_H,
-                              true, true);
-    lv_obj_t *send_lbl = label_new(s_ui.comp_send, MJT_TAP_SEND, MJ_COL_TEXT, -1, 0, 0, false);
-    lv_obj_center(send_lbl);
+    /* 焦点行上下 1px 金内线(后建覆盖行底色/分隔线;首行上金线压台账上边框) */
+    s_ui.comp_fline_top = box_new(s_ui.comp_ledger, 0, 0, MJ_ROW_W, 1,
+                                  MJ_COL_GOLD, MJ_OPA_COVER);
+    lv_obj_add_flag(s_ui.comp_fline_top, LV_OBJ_FLAG_HIDDEN);
+    s_ui.comp_fline_bot = box_new(s_ui.comp_ledger, 0, 0, MJ_ROW_W, 1,
+                                  MJ_COL_GOLD, MJ_OPA_COVER);
+    lv_obj_add_flag(s_ui.comp_fline_bot, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *pay_bar = card_new(s_scr, MJ_MARGIN, MJ_PAY_Y, 216, MJ_PAY_H, false, false);
-    label_new(pay_bar, MJT_TO_PAY, MJ_COL_DIM, LV_ALIGN_LEFT_MID, MJ_COMP_TITLE_X, 0, false);
-    lv_obj_t *pay = label_new(pay_bar, "", MJ_COL_GOLD,
-                              LV_ALIGN_LEFT_MID, MJ_COMP_VALUE_X, 0, false);
-    lv_obj_set_width(pay, MJ_COMP_VALUE_W);
+    /* 合计行(应付):20px 弱色标题 + 40px 金色「数字+分」,右缘距内容右缘 14 */
+    s_ui.comp_sum = box_new(s_ui.comp_ledger, 0, s_comp_rows * MJ_ROW_H,
+                            MJ_ROW_W, MJ_SUM_H, MJ_COL_CARD, LV_OPA_TRANSP);
+    label_new(s_ui.comp_sum, MJT_TO_PAY, MJ_COL_DIM,
+              LV_ALIGN_LEFT_MID, MJ_TITLE_X, 0, false);
+    lv_obj_t *pay = label_new(s_ui.comp_sum, "", MJ_COL_GOLD,
+                              LV_ALIGN_LEFT_MID, MJ_ROW_W - 14 - MJ_SUM_AMT_W, 0, true);
+    lv_obj_set_width(pay, MJ_SUM_AMT_W);
     lv_obj_set_style_text_align(pay, LV_TEXT_ALIGN_RIGHT, 0);
     s_ui.comp_pay = pay;
+
+    /* 发送钮:位置尺寸不变;深字压金底(浅字对比度不足,视觉稿修订) */
+    s_ui.comp_send = card_new(s_scr, MJ_MARGIN, MJ_SEND_BTN_Y, 216, MJ_SEND_BTN_H,
+                              true, true);
+    lv_obj_t *send_lbl = label_new(s_ui.comp_send, MJT_TAP_SEND, MJ_COL_ON_GOLD,
+                                   -1, 0, 0, false);
+    lv_obj_center(send_lbl);
 
     comp_refresh();
     s_state = PG_COMPUTE;
@@ -853,15 +1079,7 @@ static void comp_key(bsp_btn_t btn)
 {
     /* 焦点布局(R6/R8):0=返回 chip,1..s_comp_rows=选择行,s_comp_rows+1=发送按钮 */
     bool on_send = (s_focus_idx == (int)s_comp_rows + 1);
-    bool on_row = (s_focus_idx >= 1 && s_focus_idx <= (int)s_comp_rows);
-    uint8_t logical = MJR_ME;
-
-    if (on_row) {
-        /* 焦点槽位 → 逻辑行 */
-        for (uint8_t l = 0; l < MJR_COUNT; l++) {
-            if (comp_slot_of(l) == s_focus_idx - 1) logical = l;
-        }
-    }
+    uint8_t logical = comp_logical_of_focus(); /* 无行时 = MJR_COUNT(仅发送钮路径用) */
 
     switch (btn) {
     case BSP_BTN_UP:
@@ -934,19 +1152,18 @@ static void build_sending(void)
     timers_delete_all();
     show_screen(screen_new());
 
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%ld", (long)s_offer_frame.amount);
-    s_ui.send_amount = label_new(s_scr, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 64, true);
+    /* 金额:数字+分,40px 金色 y=56(TOP_MID),三态共用一副骨架 */
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%ld%s", (long)s_offer_frame.amount, MJT_SCORE_UNIT);
+    s_ui.send_amount = label_new(s_scr, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 56, true);
 
+    /* 呼吸条:宽 8、高 16/24/32、圆角 2,组宽 56(3×8+2×16)水平居中,底对齐 y=158 */
     static const int heights[3] = { 16, 24, 32 };
+    int x0 = (MJ_SCREEN_W - 56) / 2;
     for (int i = 0; i < 3; i++) {
-        lv_obj_t *bar = lv_obj_create(s_scr);
-        lv_obj_set_size(bar, 8, heights[i]);
-        lv_obj_align(bar, LV_ALIGN_CENTER, (i - 1) * 16, 10);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(MJ_COL_GOLD), 0);
-        lv_obj_set_style_bg_opa(bar, MJ_OPA_COVER, 0);
-        lv_obj_set_style_border_width(bar, 0, 0);
-        lv_obj_set_style_radius(bar, 4, 0);
+        lv_obj_t *bar = box_new(s_scr, x0 + i * 24, 158 - heights[i],
+                                8, heights[i], MJ_COL_GOLD, MJ_OPA_COVER);
+        lv_obj_set_style_radius(bar, 2, 0);
         lv_obj_set_style_opa(bar, MJ_OPA_BREATHE, 0);
         s_ui.send_bar[i] = bar;
     }
@@ -961,25 +1178,50 @@ static void build_sending(void)
 
 static void sending_show_result(bool success)
 {
-    /* 持锁调用:删呼吸条与提示行,结果文案+新分数 */
+    /* 持锁调用:拆等待期图形(呼吸条/提示行/可能残留的结果图形),再按相位重建 */
     for (int i = 0; i < 3; i++) {
         if (s_ui.send_bar[i]) {
             lv_obj_delete(s_ui.send_bar[i]);
             s_ui.send_bar[i] = NULL;
         }
     }
+    for (int i = 0; i < 2; i++) {
+        if (s_ui.send_mark[i]) {
+            lv_obj_delete(s_ui.send_mark[i]);
+            s_ui.send_mark[i] = NULL;
+        }
+    }
     if (s_ui.send_closer) {
         lv_obj_delete(s_ui.send_closer);
         s_ui.send_closer = NULL;
     }
+    if (s_ui.send_result) {
+        lv_obj_delete(s_ui.send_result);
+        s_ui.send_result = NULL;
+    }
+
+    /* 中央图形区:呼吸条原位换绿勾(成功)/红叉(超时),两段 4 宽圆头线段 */
+    if (success) {
+        s_ui.send_mark[0] = line_new(s_scr, MJ_PTS_CHECK_A, MJ_PTS_STROKE_N,
+                                     0, 0, MJ_COL_GREEN, 4);
+        s_ui.send_mark[1] = line_new(s_scr, MJ_PTS_CHECK_B, MJ_PTS_STROKE_N,
+                                     0, 0, MJ_COL_GREEN, 4);
+    } else {
+        s_ui.send_mark[0] = line_new(s_scr, MJ_PTS_CROSS_A, MJ_PTS_STROKE_N,
+                                     0, 0, MJ_COL_RED, 4);
+        s_ui.send_mark[1] = line_new(s_scr, MJ_PTS_CROSS_B, MJ_PTS_STROKE_N,
+                                     0, 0, MJ_COL_RED, 4);
+    }
+
     if (s_ui.send_wait) {
         lv_label_set_text(s_ui.send_wait, success ? MJT_SUCCESS : MJT_TIMEOUT);
         lv_obj_set_style_text_color(s_ui.send_wait,
                                     lv_color_hex(success ? MJ_COL_GOLD : MJ_COL_RED), 0);
     }
+    /* 新分数:未扣款(超时)显示原值,成功显示扣款后新值;数字+分 40px y=236 */
     char buf[24];
     snprintf(buf, sizeof(buf), "%ld%s", (long)s_score, MJT_SCORE_UNIT);
-    s_ui.send_result = label_new(s_scr, buf, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 238, true);
+    s_ui.send_result = label_new(s_scr, buf, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 236, true);
 }
 
 /* SENDING 等待期拆除(D3 单一路径:超时与手动取消共用):停 OFFER 广播/
@@ -1047,26 +1289,23 @@ static void popup_adjust_show(const mj_adjust_t *a)
 
     popup_close(); /* 防御:同一时刻至多一个弹窗 */
 
-    lv_obj_t *mask = lv_obj_create(s_scr);
-    lv_obj_align(mask, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_set_size(mask, MJ_SCREEN_W, MJ_SCREEN_H);
-    lv_obj_clear_flag(mask, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(mask, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(mask, MJ_OPA_MASK, 0);
-    lv_obj_set_style_border_width(mask, 0, 0);
-    lv_obj_set_style_radius(mask, 0, 0);
+    /* 70% 黑遮罩(视觉稿 07:rgba(0,0,0,.7)) */
+    lv_obj_t *mask = box_new(s_scr, 0, 0, MJ_SCREEN_W, MJ_SCREEN_H,
+                             0x000000, MJ_OPA_MASK);
     s_ui.popup = mask;
 
+    /* 卡 216×128 @(12,96) 底色亮一档(CARD_HI);三行顶部锚定 y=20/54/88,
+     * 均居中 20px(pad 清零,y 值按稿直达,不依赖字行高度量) */
     lv_obj_t *card = card_new(mask, MJ_MARGIN, 96, 216, 128, false, false);
-    /* 三行垂直以卡中心为锚(CENTER+偏移,与 chip/发送钮同一居中机制,
-     * 不依赖字行高度量——卡内 TOP_MID 手算 y 在真机上垂直偏移,同类缺陷) */
+    lv_obj_set_style_pad_all(card, 0, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(MJ_COL_CARD_HI), 0);
     /* 对端昵称行:T4/D6 换 CJK 字体(弹窗中文昵称原样渲染) */
-    lv_obj_t *name_lbl = label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_CENTER, 0, -48, false);
+    lv_obj_t *name_lbl = label_new(card, a->name, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 20, false);
     lv_obj_set_style_text_font(name_lbl, &app_font_cjk_20, 0);
     adjust_delta_text(a->delta, buf, sizeof(buf));
-    label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_CENTER, 0, -16, false);
+    label_new(card, buf, MJ_COL_GOLD, LV_ALIGN_TOP_MID, 0, 54, false);
     adjust_score_text(a->score, buf, sizeof(buf));
-    label_new(card, buf, MJ_COL_TEXT, LV_ALIGN_CENTER, 0, 16, false);
+    label_new(card, buf, MJ_COL_TEXT, LV_ALIGN_TOP_MID, 0, 88, false);
 }
 
 static void popup_accept(void)
@@ -1609,11 +1848,23 @@ static void cb_breathe_tick(lv_timer_t *timer)
 {
     (void)timer;
     s_breathe_phase++;
-    for (int i = 0; i < 3; i++) {
-        if (s_ui.send_bar[i]) {
-            uint8_t opa = ((s_breathe_phase + (uint8_t)i) & 1) ? MJ_OPA_BREATHE
-                                                               : MJ_OPA_COVER;
-            lv_obj_set_style_opa(s_ui.send_bar[i], opa, 0);
+    if (s_state == PG_COMPUTE) {
+        /* 调值态:仅焦点行两个小三角呼吸(opa 两档,300ms,同相位) */
+        uint8_t logical = comp_logical_of_focus();
+        if (logical < MJR_COUNT && s_ui.comp_chev_l[logical] &&
+            s_ui.comp_chev_r[logical]) {
+            uint8_t opa = (s_breathe_phase & 1) ? MJ_OPA_BREATHE : MJ_OPA_COVER;
+            lv_obj_set_style_opa(s_ui.comp_chev_l[logical], opa, 0);
+            lv_obj_set_style_opa(s_ui.comp_chev_r[logical], opa, 0);
+        }
+    } else {
+        /* SENDING:呼吸条错峰两档切换 */
+        for (int i = 0; i < 3; i++) {
+            if (s_ui.send_bar[i]) {
+                uint8_t opa = ((s_breathe_phase + (uint8_t)i) & 1) ? MJ_OPA_BREATHE
+                                                                   : MJ_OPA_COVER;
+                lv_obj_set_style_opa(s_ui.send_bar[i], opa, 0);
+            }
         }
     }
 }
