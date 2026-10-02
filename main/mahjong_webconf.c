@@ -253,11 +253,13 @@ static const char *webconf_render_page(void)
     return s_page;
 }
 
-/* 探测路径/404 → 302 回 /(spec R2;302 而非示例的 303)。 */
+/* 探测路径/404 → 302 回 /(spec R2;302 而非示例的 303)。
+ * Location 用绝对地址(spec R2 场景文本即 http://192.168.4.1/):定制
+ * CNA/WebView 对相对 Location 的解析不可靠,会拿到无效门户 URL 卡加载。 */
 static esp_err_t webconf_h_redirect(httpd_req_t *req)
 {
     httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", "/");
+    httpd_resp_set_hdr(req, "Location", k_captive_uri);
     /* iOS CNA 需要响应体内容才识别 captive portal,不能只发头 */
     httpd_resp_send(req, "Redirect to the captive portal", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;

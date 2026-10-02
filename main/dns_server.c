@@ -12,6 +12,9 @@
  *      会遗留 UDP 套接字;配网会话反复进出,泄漏会耗尽 fd。
  *   2. 应答规则命中时读取 entry[i].ip(示例误读 entry[0])。
  *   3. 每包日志降为 DEBUG,避免探测风暴刷屏。
+ *   4. 解答数按实际写入的 A 记录累计;非 A 查询(如 AAAA)返回 NOERROR
+ *      且 ANCOUNT=0。示例把 qd_count 预置为解答数并预留解答区,未命中
+ *      规则时留下全零伪解答,现代手机解析器可能判为畸形应答而重试。
  */
 
 #include <sys/param.h>
@@ -146,9 +149,10 @@ static int parse_dns_request(char *req, size_t req_len, char *dns_reply, size_t 
     header->flags |= QR_FLAG;
 
     uint16_t qd_count = ntohs(header->qd_count);
-    header->an_count = htons(qd_count);
+    /* 解答数按实际写入的 A 记录累计;非 A 查询(如 AAAA)保持空解答(NOERROR)。 */
+    header->an_count = 0;
 
-    int reply_len = qd_count * sizeof(dns_answer_t) + req_len;
+    int reply_len = req_len;
     if (reply_len > (int)dns_reply_max_len) {
         return -1;
     }
@@ -189,20 +193,30 @@ static int parse_dns_request(char *req, size_t req_len, char *dns_reply, size_t 
                     }
                 }
             }
-            if (ip.addr == IPADDR_ANY) {    // no rule applies, continue with another question
-                continue;
+            // 无规则命中:该问题保持无解答(NOERROR),不写伪解答
+            if (ip.addr != IPADDR_ANY) {
+                if (reply_len + (int)sizeof(dns_answer_t) > (int)dns_reply_max_len) {
+                    return -1;
+                }
+                dns_answer_t *answer = (dns_answer_t *)cur_ans_ptr;
+
+                answer->ptr_offset = htons(0xC000 | (cur_qd_ptr - dns_reply));
+                answer->type = htons(qd_type);
+                answer->class = htons(qd_class);
+                answer->ttl = htonl(ANS_TTL_SEC);
+                answer->addr_len = htons(sizeof(ip.addr));
+                answer->ip_addr = ip.addr;
+
+                cur_ans_ptr += sizeof(dns_answer_t);
+                reply_len += sizeof(dns_answer_t);
+                header->an_count = htons((uint16_t)(ntohs(header->an_count) + 1));
+
+                ESP_LOGD(TAG, "Answer with PTR offset: 0x%" PRIX16 " and IP 0x%" PRIX32, ntohs(answer->ptr_offset), ip.addr);
             }
-            dns_answer_t *answer = (dns_answer_t *)cur_ans_ptr;
-
-            answer->ptr_offset = htons(0xC000 | (cur_qd_ptr - dns_reply));
-            answer->type = htons(qd_type);
-            answer->class = htons(qd_class);
-            answer->ttl = htonl(ANS_TTL_SEC);
-            answer->addr_len = htons(sizeof(ip.addr));
-            answer->ip_addr = ip.addr;
-
-            ESP_LOGD(TAG, "Answer with PTR offset: 0x%" PRIX16 " and IP 0x%" PRIX32, ntohs(answer->ptr_offset), ip.addr);
         }
+
+        /* 指向下一个问题(单问题查询只跑一轮) */
+        cur_qd_ptr = name_end_ptr + sizeof(dns_question_t);
     }
     return reply_len;
 }
