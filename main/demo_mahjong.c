@@ -546,7 +546,7 @@ static void focus_setup(lv_obj_t *const *objs, int cnt, int idx)
 
 static void focus_move_wrap(int dir, int cycle_end)
 {
-    /* cycle_end:参与循环的条目数(发送按钮等尾部条目只在指定路径进入) */
+    /* cycle_end:参与循环的条目数(不含的尾部条目(若有)只能经指定路径进入) */
     if (cycle_end <= 0) return;
     int old_idx = s_focus_idx;
     if (s_focus_idx >= cycle_end) s_focus_idx = 0;
@@ -1077,7 +1077,8 @@ static void comp_enter_send(void)
 
 static void comp_key(bsp_btn_t btn)
 {
-    /* 焦点布局(R6/R8):0=返回 chip,1..s_comp_rows=选择行,s_comp_rows+1=发送按钮 */
+    /* 焦点布局:0=返回 chip,1..s_comp_rows=选择行,s_comp_rows+1=发送按钮;
+     * 三者共同参与 UP/DOWN 循环,发送钮随时可导航到达 */
     bool on_send = (s_focus_idx == (int)s_comp_rows + 1);
     uint8_t logical = comp_logical_of_focus(); /* 无行时 = MJR_COUNT(仅发送钮路径用) */
 
@@ -1085,16 +1086,7 @@ static void comp_key(bsp_btn_t btn)
     case BSP_BTN_UP:
     case BSP_BTN_DOWN: {
         int dir = (btn == BSP_BTN_DOWN) ? 1 : -1;
-        if (on_send) {
-            if (dir < 0) { /* 从发送按钮向上回到最后一行 */
-                s_focus_idx = (int)s_comp_rows;
-                s_value_mode = false;
-                if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
-                    comp_refresh();
-                    bsp_lvgl_unlock();
-                }
-            }
-        } else if (s_value_mode) {
+        if (s_value_mode) {
             comp_step_value(logical, dir);
             if (logical == MJR_HAN) {
                 /* 番变化可能隐藏符行:行数与焦点槽位随之调整 */
@@ -1109,8 +1101,8 @@ static void comp_key(bsp_btn_t btn)
                 bsp_lvgl_unlock();
             }
         } else {
-            /* 浏览态:返回 chip 与选择行参与循环;发送按钮仅经锁定路径进入 */
-            ui_focus_move(dir, (int)s_comp_rows + 1);
+            /* 浏览态:返回 chip、选择行与发送按钮共同参与循环(发送钮随时可达) */
+            ui_focus_move(dir, (int)s_comp_rows + 2);
             if (bsp_lvgl_lock(MJ_UI_LOCK_MS)) {
                 comp_refresh();
                 bsp_lvgl_unlock();

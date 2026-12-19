@@ -667,6 +667,35 @@ int main(void)
     mjrt_key(BSP_BTN_OK);                            /* chip OK → HOME */
     assert(s_state == PG_HOME);
 
+    /* ── 8c) 焦点修复:给分页发送钮加入 UP/DOWN 循环。不锁定任何行,
+     *        首行 DOWN 直抵发送钮,OK 进入 SENDING;发送钮 UP 回末行、
+     *        DOWN 回绕返回 chip。(复用 8b 启动,不加新 boot。) ── */
+    mjrt_key(BSP_BTN_OK);                            /* HOME 给分 → COMPUTE */
+    assert(s_state == PG_COMPUTE && s_comp_rows == 5);
+    assert(s_focus_idx == 1);                        /* 默认焦点=首行 */
+    for (int i = 0; i < (int)s_comp_rows; i++) mjrt_key(BSP_BTN_DOWN);
+    assert(s_focus_idx == (int)s_comp_rows + 1);     /* 未经任何锁定直抵发送钮 */
+    assert(mjrt_focused(s_ui.comp_send) && !mjrt_focused(s_ui.comp_back));
+    mjrt_key(BSP_BTN_OK);                            /* 发送钮 OK → SENDING */
+    assert(s_state == PG_SENDING && s_send_phase == SEND_WAIT);
+    assert(s_offer_frame.amount > 0);                /* 当前选择即时算分可发 */
+    mjrt_key(BSP_BTN_OK);                            /* SEND_WAIT 任意键取消 → COMPUTE */
+    assert(s_state == PG_COMPUTE);                   /* (phase 残留到下次发送才重置) */
+    assert(s_focus_idx == 1);                        /* 取消回页默认焦点回首行 */
+    for (int i = 0; i < (int)s_comp_rows; i++) mjrt_key(BSP_BTN_DOWN);
+    assert(s_focus_idx == (int)s_comp_rows + 1);     /* 再次直抵发送钮 */
+    mjrt_key(BSP_BTN_UP);                            /* 发送钮 UP → 末行 */
+    assert(s_focus_idx == (int)s_comp_rows && !mjrt_focused(s_ui.comp_send));
+    mjrt_key(BSP_BTN_DOWN);                          /* 末行 DOWN → 发送钮 */
+    assert(s_focus_idx == (int)s_comp_rows + 1);
+    mjrt_key(BSP_BTN_DOWN);                          /* 发送钮 DOWN → 回绕返回 chip */
+    assert(s_focus_idx == 0 && mjrt_focused(s_ui.comp_back));
+    mjrt_key(BSP_BTN_UP);                            /* chip UP → 回绕发送钮 */
+    assert(s_focus_idx == (int)s_comp_rows + 1 && mjrt_focused(s_ui.comp_send));
+    mjrt_key(BSP_BTN_DOWN);                          /* 发送钮 DOWN → 回绕返回 chip */
+    mjrt_key(BSP_BTN_OK);                            /* chip OK → HOME(复原向量 A 起点) */
+    assert(s_state == PG_HOME);
+
     /* ── 8) 算分集成向量 A:4番30符 子荣和 = 7700,COMPUTE→SENDING→COMMITTED 扣分 ── */
     mjrt_key(BSP_BTN_OK);                            /* HOME 给分 → COMPUTE */
     assert(s_state == PG_COMPUTE && s_comp_rows == 5);
