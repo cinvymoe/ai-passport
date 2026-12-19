@@ -29,6 +29,7 @@ typedef enum {
     APP_EVENT_ACTIVATION_RESULT,
     APP_EVENT_ACTIVATION_TICK,
     APP_EVENT_SESSION,
+    APP_EVENT_AUDIO_CHANNEL,
     APP_EVENT_TTS_STATE,
     APP_EVENT_AUDIO_PLAYBACK_DONE,
     APP_EVENT_BATTERY,
@@ -87,6 +88,7 @@ typedef struct {
         } activation_result;
         uint32_t activation_tick_seconds;
         bool session_connected;
+        bool audio_channel_open;
         app_tts_state_t tts_state;
         struct {
             int soc;

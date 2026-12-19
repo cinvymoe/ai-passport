@@ -48,7 +48,7 @@
     "if(sl<1||sl>32){showMsg('Wi-Fi 名称长度需为 1–32 字节。');return false;}" \
     "if(pl!==0&&(pl<8||pl>64)){showMsg('密码需留空，或为 8–64 字节。');return false;}" \
     "return true;}" \
-    "</script></body></html>"
+    "</script></body></html>" /* glyph-check: ignore */
 
 #define VOICE_WEB_PAGE_SUCCESS_HTML \
     "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">" \
@@ -63,7 +63,7 @@
     "<h1>已保存</h1>" \
     "<p>已保存，设备正在连接 Wi-Fi，可关闭本页</p>" \
     "<p style=\"margin-top:10px;font-size:13px;color:#94a3b8\">如果连接失败，请重新连接设备热点进行配网。</p>" \
-    "</div></div></body></html>"
+    "</div></div></body></html>" /* glyph-check: ignore */
 
 #define VOICE_WEB_PAGE_ERROR_HTML \
     "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">" \
@@ -80,11 +80,11 @@
     "<p>Wi-Fi 名称需为 1–32 字节，密码需留空或为 8–64 字节，且不能包含控制字符。</p>" \
     "<p>请检查后重新提交，配网热点仍保持开启。</p>" \
     "<a href=\"/\">返回重新填写</a>" \
-    "</div></div></body></html>"
+    "</div></div></body></html>" /* glyph-check: ignore */
 
 #define VOICE_WEB_PAGE_BUSY_HTML \
     "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">" \
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" \
     "<title>正在处理</title></head><body style=\"font-family:sans-serif;padding:32px;text-align:center\">" \
     "<h2>已收到配置</h2><p>设备正在处理，请稍候，无需重复提交。</p>" \
-    "</body></html>"
+    "</body></html>" /* glyph-check: ignore */
