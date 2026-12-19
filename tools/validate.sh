@@ -88,7 +88,7 @@ run_static_checks() {
             tests/test_ui_pixel_math.c main/ui_pixel_math.c \
             -o "${test_dir}/test_ui_pixel_math"
         "${test_dir}/test_ui_pixel_math"
-        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Itests/demo_stubs -Imain \
             tests/test_demo_navigation.c main/demo_navigation.c \
             -o "${test_dir}/test_demo_navigation"
         "${test_dir}/test_demo_navigation"
@@ -111,6 +111,26 @@ run_static_checks() {
         tests/test_bsp_es8311_sleep_check.c components/bsp/src/bsp_es8311_sleep_check.c \
         -o "${test_dir}/test_bsp_es8311_sleep_check"
     "${test_dir}/test_bsp_es8311_sleep_check"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mahjong_score.c main/mahjong_score.c \
+        -o "${test_dir}/test_mahjong_score"
+    "${test_dir}/test_mahjong_score"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_app_power.c main/app_power_idle.c \
+        -o "${test_dir}/test_app_power"
+    "${test_dir}/test_app_power"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mahjong_proto.c main/mahjong_proto.c \
+        -o "${test_dir}/test_mahjong_proto"
+    "${test_dir}/test_mahjong_proto"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Itests/demo_stubs -Imain \
+        tests/test_mahjong_store.c main/mahjong_store.c \
+        -o "${test_dir}/test_mahjong_store"
+    "${test_dir}/test_mahjong_store"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Itests/demo_stubs -Imain \
+        tests/test_mahjong_webconf.c \
+        -o "${test_dir}/test_mahjong_webconf"
+    "${test_dir}/test_mahjong_webconf"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
         tests/test_bsp_battery.c -o "${test_dir}/test_bsp_battery"
@@ -136,7 +156,7 @@ run_static_checks() {
         -o "${test_dir}/test_bsp_audio_recovery"
     "${test_dir}/test_bsp_audio_recovery"
     if [[ "${demo_present}" == 1 ]]; then
-        for demo in audio low_power ble wifi; do
+        for demo in audio low_power ble wifi mahjong; do
             "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
                 -ffunction-sections -fdata-sections -Itests/demo_stubs -Imain \
                 "tests/test_demo_${demo}_runtime.c" "${dead_strip_flag}" \
@@ -145,6 +165,7 @@ run_static_checks() {
         done
     fi
     PYTHONDONTWRITEBYTECODE=1 python3 tests/test_battery_profile.py
+    PYTHONDONTWRITEBYTECODE=1 python3 tests/test_mahjong_fonts.py
     if [[ "${demo_present}" == 1 ]]; then
         PYTHONDONTWRITEBYTECODE=1 python3 tests/test_deep_sleep_contract.py
         PYTHONDONTWRITEBYTECODE=1 python3 tests/test_key_wake_contract.py

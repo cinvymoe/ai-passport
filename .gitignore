@@ -11,3 +11,9 @@ managed_components/
 /.agents/skills/passport-build
 /.agents/skills/passport-device-test
 /.agents/skills/passport-debug
+
+# spec-superflow workflow state (change artifacts, worktrees); not maintained docs
+/changes/
+
+# Local remote-flash host and device serials (personal; never commit)
+/tools/flash-remote.local.env

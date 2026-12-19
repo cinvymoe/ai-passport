@@ -1,5 +1,7 @@
-// main/demo.h —— 每个演示页实现的统一接口。
-// 新增演示页 = 实现 enter/exit/key，慢服务按需实现 start/stop，再注册到 DEMOS[]。
+// main/demo.h —— 页面实现的统一接口。
+// demo_entry_t 契约保留,页面自洽:enter/exit 持 LVGL 锁创建/删除页面;
+// key 由输入任务调用,函数自行缩短 LVGL 锁范围;start/stop 在锁外启停慢服务,
+// stop 必须先于删页面停掉全部 producer(任务/定时器/回调)。
 #pragma once
 
 #include "bsp_button.h"
@@ -13,28 +15,8 @@ typedef struct {
     esp_err_t (*stop)(void);                      // 可选:删页面前,不持 LVGL 锁停止 producer
 } demo_entry_t;
 
-// 各演示页(定义在各自的 .c 里)
-void demo_display_enter(void); void demo_display_exit(void);
-void demo_display_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-
-void demo_button_enter(void);  void demo_button_exit(void);
-void demo_button_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-
-void demo_audio_enter(void);   void demo_audio_exit(void);
-void demo_audio_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-esp_err_t demo_audio_start(void); esp_err_t demo_audio_stop(void);
-
-void demo_battery_enter(void); void demo_battery_exit(void);
-void demo_battery_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-
-void demo_wifi_enter(void);    void demo_wifi_exit(void);
-void demo_wifi_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-esp_err_t demo_wifi_start(void); esp_err_t demo_wifi_stop(void);
-
-void demo_ble_enter(void);     void demo_ble_exit(void);
-void demo_ble_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-esp_err_t demo_ble_start(void); esp_err_t demo_ble_stop(void);
-
-void demo_low_power_enter(void); void demo_low_power_exit(void);
-void demo_low_power_key(bsp_btn_t btn, bsp_btn_ev_t ev);
-esp_err_t demo_low_power_start(void); esp_err_t demo_low_power_stop(void);
+// 麻将记分页(唯一应用;定义在 demo_mahjong.c)
+void demo_mahjong_enter(void); void demo_mahjong_exit(void);
+void demo_mahjong_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+esp_err_t demo_mahjong_start(void); esp_err_t demo_mahjong_stop(void);
+bool demo_mahjong_busy(void);   // 配网流程激活期间为真(app_power 豁免依据)
