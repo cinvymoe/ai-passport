@@ -159,13 +159,13 @@ if [[ -n "$sn" ]]; then
     [[ "$found_sn" == "$sn" ]] || die "serial mismatch: expected $sn, found ${found_sn:-<none>}; not flashing"
     log "serial ok: $found_sn"
 elif [[ -n "$found_sn" ]]; then
-    log "warning: --allow-any-device set; flashing $found_sn without an expected serial"
+    log "warning: --allow-any-device set; continuing without an expected serial (device $found_sn)"
 else
-    log "warning: --allow-any-device set and no serial could be read; flashing anyway"
+    log "warning: --allow-any-device set and no serial could be read; continuing anyway"
 fi
 
 if ((check_only)); then
-    log "[4/4] --check: copy, checksum, and serial check passed; skipping flash"
+    log "[4/4] --check: copy and checksum verified; skipping flash"
     exit 0
 fi
 
