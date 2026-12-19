@@ -1,0 +1,73 @@
+# Voice UI fixed-copy character inventory
+# Source: main/voice_ui.c block VOICE_UI_TEXT_BEGIN..VOICE_UI_TEXT_END
+# Printable ASCII U+0020..U+007E is always included.
+# Non-ASCII code points:
+U+2026	…
+U+4E2D	中
+U+4E86	了
+U+4F59	余
+U+5019	候
+U+518D	再
+U+5199	写
+U+51FA	出
+U+5269	剩
+U+52A8	动
+U+52A9	助
+U+53D1	发
+U+540D	名
+U+540E	后
+U+542C	听
+U+542F	启
+U+56DE	回
+U+5728	在
+U+5740	址
+U+586B	填
+U+59CB	始
+U+5B8C	完
+U+5BC6	密
+U+5F00	开
+U+5F85	待
+U+601D	思
+U+6210	成
+U+624B	手
+U+6253	打
+U+6309	按
+U+63A5	接
+U+64AD	播
+U+653E	放
+U+672A	未
+U+673A	机
+U+675F	束
+U+6B63	正
+U+6D3B	活
+U+6FC0	激
+U+70B9	点
+U+70ED	热
+U+751F	生
+U+77E5	知
+U+7801	码
+U+79D2	秒
+U+79F0	称
+U+7A0D	稍
+U+7B49	等
+U+7B54	答
+U+7ED3	结
+U+7F51	网
+U+8003	考
+U+8046	聆
+U+8BD5	试
+U+8BDD	话
+U+8BED	语
+U+8BEF	误
+U+8BF4	说
+U+8BF7	请
+U+8FDE	连
+U+914D	配
+U+91CD	重
+U+91CF	量
+U+9519	错
+U+97F3	音
+U+FF0C	，
+
+# Total required code points: 161
+# Non-ASCII code points: 66

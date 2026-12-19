@@ -15,6 +15,36 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+### 语音界面中文字库子集
+
+AI 语音界面（`main/voice_ui.c`）使用四款生成的 LVGL 字库：
+[`fonts/voice_font_14.c`](fonts/voice_font_14.c)、
+[`fonts/voice_font_16.c`](fonts/voice_font_16.c)、
+[`fonts/voice_font_20.c`](fonts/voice_font_20.c)、
+[`fonts/voice_font_28.c`](fonts/voice_font_28.c)（14/16/20/28 px，4 bpp，未压缩，
+无字偶距，LVGL 9 格式）。
+
+- 来源与许可：Noto Sans CJK SC Regular（版本 2.004），从
+  `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`（子字体索引 2）提取，
+  上游为 <https://github.com/googlefonts/noto-cjk>。许可为 SIL Open Font
+  License 1.1，完整许可与版权声明见
+  [`fonts/LICENSE-NotoSansCJK-OFL-1.1.txt`](fonts/LICENSE-NotoSansCJK-OFL-1.1.txt)。
+  不提交源 TTC/OTF。
+- 字符范围：共 161 个码点——可打印 ASCII `U+0020..U+007E`，加上
+  `main/voice_ui.c` 固定文案块使用的 66 个非 ASCII 字符（中文文案、`，`、`…`）。
+  完整清单见 [`fonts/voice_ui_charset.txt`](fonts/voice_ui_charset.txt)。
+  `main/voice_ui.c` 会把字库中无字形的动态字符替换为 `?`。
+- 转换命令：在仓库根目录运行 `tools/gen_voice_fonts.sh`。脚本使用 `fontTools`
+  将 SC 子字体提取到 `/tmp/voice-fonts/`，并调用
+  `npx --yes lv_font_conv@1.5.3`，参数为 `--size N --bpp 4 --format lvgl
+  --no-compress --no-kerning --lv-font-name voice_font_N --lv-include lvgl.h`；
+  同时重写 `fonts/voice_ui_charset.txt`，并调用 `tools/check_voice_glyphs.py`
+  验证字形覆盖。
+- Flash 占用（ESP32-C3，text 段）：14 px 10,773 B；16 px 13,345 B；20 px
+  19,286 B；28 px 35,772 B（合计 79,176 B）。
+- 目标路径：`main/CMakeLists.txt`（由集成者维护）需将 `voice_ui.c` 与四个
+  `../assets/fonts/voice_font_*.c` 加入 `SRCS`。
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。

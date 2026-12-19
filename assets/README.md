@@ -17,6 +17,37 @@ Store reusable font files and generated font sources in `fonts/`.
 - Check Flash and internal-RAM impact before adding a font; the ESP32-C3 has no PSRAM.
 - Do not commit fonts whose license does not permit redistribution.
 
+### Voice UI Chinese subsets
+
+The AI voice UI (`main/voice_ui.c`) uses four generated LVGL fonts:
+[`fonts/voice_font_14.c`](fonts/voice_font_14.c),
+[`fonts/voice_font_16.c`](fonts/voice_font_16.c),
+[`fonts/voice_font_20.c`](fonts/voice_font_20.c), and
+[`fonts/voice_font_28.c`](fonts/voice_font_28.c) (14/16/20/28 px, 4 bpp,
+uncompressed, no kerning, LVGL 9 format).
+
+- Source and license: Noto Sans CJK SC Regular (version 2.004), extracted from
+  `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc` (subfont index 2),
+  upstream <https://github.com/googlefonts/noto-cjk>. Licensed under SIL Open
+  Font License 1.1; the full license and copyright notice are in
+  [`fonts/LICENSE-NotoSansCJK-OFL-1.1.txt`](fonts/LICENSE-NotoSansCJK-OFL-1.1.txt).
+  The source TTC/OTF is not committed.
+- Character range: 161 code points — printable ASCII `U+0020..U+007E` plus the
+  66 non-ASCII characters used by the fixed-copy block in `main/voice_ui.c`
+  (Chinese text, `，`, `…`). The exact inventory is
+  [`fonts/voice_ui_charset.txt`](fonts/voice_ui_charset.txt). Dynamic strings
+  without a glyph are replaced with `?` by `main/voice_ui.c`.
+- Conversion: run `tools/gen_voice_fonts.sh` from the repository root. It uses
+  `fontTools` to extract the SC subfont to `/tmp/voice-fonts/` and
+  `npx --yes lv_font_conv@1.5.3` with `--size N --bpp 4 --format lvgl
+  --no-compress --no-kerning --lv-font-name voice_font_N --lv-include lvgl.h`;
+  it also rewrites `fonts/voice_ui_charset.txt` and verifies coverage with
+  `tools/check_voice_glyphs.py`.
+- Flash footprint (ESP32-C3, text sections): 14 px 10,773 B; 16 px 13,345 B;
+  20 px 19,286 B; 28 px 35,772 B (total 79,176 B).
+- Destination: `main/CMakeLists.txt` (integrator-owned) must add `voice_ui.c`
+  and the four `../assets/fonts/voice_font_*.c` files to `SRCS`.
+
 ## Images
 
 Store reusable source images and generated display assets in `images/`.
