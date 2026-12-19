@@ -95,7 +95,7 @@ static void input_dispatch_suspend(void) {
 // 入睡专用收尾(main.c 内,可访问静态输入派发状态):
 static int sleep_teardown(void) {
     input_dispatch_suspend();
-    return demo_mahjong_stop() == ESP_OK ? 0 : -1;   // demo_mahjong_stop: demo_mahjong.c:1768
+    return demo_mahjong_stop() == ESP_OK ? 0 : -1;   // demo_mahjong_stop()
 }
 
 // 装配表:空闲满 10 s、无配网豁免、无按键按住三者同时成立才允许入睡。

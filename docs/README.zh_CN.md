@@ -181,6 +181,7 @@ components/bsp/include/  BSP 公开 API 与 bsp_pins.h 硬件事实
 components/bsp/src/      显示、按键、音频、电池、共享 I2C 实现
 main/                    最小菜单、LVGL UI 与独立硬件演示页
 tests/                   可脱离硬件运行的轻量逻辑测试源
+specs/                   麻将能力规格说明（英文 / 简体中文）
 tools/                   本地与 CI 共用的验证及固件校验脚本
 docs/                    项目说明、变更记录、工程/协作规范与设计参考
 .github/                 GitHub 社区文档、PR 模板、Issue Form 与 CI 工作流
@@ -201,6 +202,7 @@ LICENSE                  仓库许可证
 | --- | --- |
 | [开发指南](/docs/development/README.zh_CN.md) | AI 工作流、工程规范、CI 与发布流程 |
 | [AI 技能](/skills/README.zh_CN.md) | 开发、环境准备、构建、真机测试与故障诊断 |
+| [麻将能力规格](/specs/README.zh_CN.md) | 直接启动、记分划转、自动休眠与网页配网设置行为 |
 | [硬件资料](/docs/hardware-design/README.zh_CN.md) | 板卡事实、接口边界、验收清单与排障 |
 | [中文字体](/docs/development/engineering/lvgl-chinese-fonts.zh_CN.md) | 字形覆盖、控件字体选择，以及中文空白排查 |
 | [Wi-Fi 配网](/docs/development/engineering/wifi-provisioning.zh_CN.md) | 蓝牙配网实现参考与配套小程序 |

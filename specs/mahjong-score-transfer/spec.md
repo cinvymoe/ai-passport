@@ -147,16 +147,16 @@ The home screen SHALL provide ±100/±1000 manual adjustment; the score MAY go n
 
 ### Requirement: R7 Page Lifecycle Contract
 
-The page SHALL implement the `demo_entry_t` contract from `main/demo.h` and register as a `DEMOS[]` entry (name "Mahjong"): enter/exit hold the LVGL lock; start/stop start and stop ESP-NOW and Wi-Fi without holding the lock; the key callback is non-blocking (enqueue only); before deleting the screen every task, timer, and callback that can reach the UI SHALL be stopped. Runtime behavior SHALL be covered by `tests/test_demo_mahjong_runtime.c` (demo_stubs pattern).
+The page SHALL implement the `demo_entry_t` contract from `main/demo.h` as the single page descriptor (`s_mahjong_page`) in `main/main.c`; `app_main` SHALL enter it directly after BSP/LVGL initialization without a demo menu or `DEMOS[]` table. Enter/exit hold the LVGL lock; start/stop start and stop ESP-NOW and Wi-Fi without holding the lock; the key callback is non-blocking (enqueue only); before deleting the screen every task, timer, and callback that can reach the UI SHALL be stopped. Runtime behavior SHALL be covered by `tests/test_demo_mahjong_runtime.c` (demo_stubs pattern).
 
-#### Scenario: Registration and re-entry
+#### Scenario: Direct boot and teardown
 
-- **WHEN** the firmware is built and Mahjong is selected in the menu
-- **THEN** the page works, the menu stays healthy after exit, and re-entry behaves
+- **WHEN** the firmware is built and boots, then the page is stopped
+- **THEN** the page is entered directly without a menu, works, and stops cleanly without leaving stale tasks, timers, or callbacks
 
 ### Requirement: R8 Chinese UI and Glyph Coverage
 
-The page UI SHALL use Chinese copy, rendered entirely by the purpose-built subset fonts in `assets/fonts/` (`app_font_20`, `app_font_40`); the character inventory `mahjong-font-inventory.txt` and the lv_font_conv command (with version) SHALL be version-controlled; before delivery every used code point SHALL be verified by glyph probing (not a placeholder). The menu entry name SHALL be ASCII ("Mahjong") and the existing menu fonts stay untouched.
+The page UI SHALL use Chinese copy, rendered entirely by the purpose-built fonts in `assets/fonts/` (`app_font_20`, `app_font_40`, and the full-GB2312 `app_font_cjk_20` for nickname surfaces); the character inventories `mahjong-font-inventory.txt` and `gb2312.txt`, the lv_font_conv command and version (`fonts/gen-fonts.sh`, 1.5.3), and the glyph verification scripts (`tools/check_glyphs.py`, `tests/test_mahjong_fonts.py`) SHALL be version-controlled; before delivery every used code point SHALL be verified by glyph probing (not a placeholder). Browser-only captive-portal HTML SHALL be excluded from the device glyph inventory; no menu entry name or menu font SHALL be required.
 
 #### Scenario: No missing glyphs
 
@@ -179,7 +179,7 @@ The protocol module (`main/mahjong_proto.{c,h}`) SHALL define a new frame type `
 
 ### Requirement: R-ADJ2 Broadcast On Adjust
 
-When the user confirms an adjustment on the ADJUST page (OK on a ±100/±1000 step, `main/demo_mahjong.c:878`), the device SHALL apply the delta to the local score (existing behavior) and SHALL broadcast a `MJ_FRAME_ADJUST` frame via `mj_transfer_send()` carrying a fresh random `tid`, the applied `delta`, the resulting local score, and the local nickname. The broadcast MUST NOT block the button callback path; if the transfer layer is not running, the adjustment still applies locally and the broadcast is skipped.
+When the user confirms an adjustment on the ADJUST page (OK on a ±100/±1000 step in `adjust_key()`), the device SHALL apply the delta to the local score (existing behavior) and SHALL broadcast a `MJ_FRAME_ADJUST` frame via `mj_transfer_send_adjust()` carrying a fresh random `tid`, the applied `delta`, the resulting local score, and the local nickname. The broadcast MUST NOT block the button callback path; if the transfer layer is not running, the adjustment still applies locally and the broadcast is skipped.
 
 #### Scenario: Adjust +1000 broadcasts
 
@@ -193,7 +193,7 @@ When the user confirms an adjustment on the ADJUST page (OK on a ±100/±1000 st
 
 ### Requirement: R-ADJ3 Peer Reminder Popup
 
-On receiving a `MJ_FRAME_ADJUST` frame, the device SHALL apply `tid` de-duplication (same rule as OFFER) and, for a new `tid`, display a modal popup showing the peer nickname, the signed delta with ± sign, and the peer's resulting score (text equivalent to "peer adjusted ±X points, current score Y"). The popup SHALL NOT apply the RSSI distance gate (reminders are informational), SHALL NOT modify the local score, and SHALL be dismissed by any of UP/DOWN/OK. While the popup is visible, incoming OFFER frames SHALL be dropped (consistent with the existing receive path, `main/demo_mahjong.c:1163`).
+On receiving a `MJ_FRAME_ADJUST` frame, the device SHALL apply `tid` de-duplication (same rule as OFFER) and, for a new `tid`, display a modal popup showing the peer nickname, the signed delta with ± sign, and the peer's resulting score (text equivalent to "peer adjusted ±X points, current score Y"). The popup SHALL NOT apply the RSSI distance gate (reminders are informational), SHALL NOT modify the local score, and SHALL be dismissed by any of UP/DOWN/OK. While the popup is visible, incoming OFFER frames SHALL be dropped (the existing `handle_frame()` receive path drops incoming frames while a popup is visible).
 
 #### Scenario: New adjustment reminder
 

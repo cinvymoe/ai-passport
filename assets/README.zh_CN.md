@@ -19,6 +19,8 @@
 | --- | --- | --- |
 | [`fonts/app_font_20.c`](fonts/app_font_20.c) | LVGL 9 位图字体源码，20 px，4 bpp，未压缩 | 麻将记分页面文案：可打印 ASCII、`±` 及 [`fonts/mahjong-font-inventory.txt`](fonts/mahjong-font-inventory.txt) 所列 CJK 码点。源字体 Noto Sans CJK SC（SIL Open Font License 1.1），`lv_font_conv` 1.5.3 生成；用 [`fonts/gen-fonts.sh`](fonts/gen-fonts.sh) 复现。编入 `main` 组件。 |
 | [`fonts/app_font_40.c`](fonts/app_font_40.c) | LVGL 9 位图字体源码，40 px，4 bpp，未压缩 | 麻将记分大分数显示：数字 `0-9`、`-` 及 亲/子/分。来源与命令同 `app_font_20`。 |
+| [`fonts/app_font_cjk_20.c`](fonts/app_font_cjk_20.c) | LVGL 9 位图字体源码，20 px，4 bpp，未压缩 | 麻将记分器昵称界面（HOME、SETTINGS、提醒弹窗对家昵称）以及 webconf 码点谓词的字形权威：可打印 ASCII 加 [`fonts/gb2312.txt`](fonts/gb2312.txt) 的完整 GB2312 字符集。源字体 Noto Sans CJK SC（SIL Open Font License 1.1），`lv_font_conv` 1.5.3 生成；用 [`fonts/gen-fonts.sh`](fonts/gen-fonts.sh) 复现。需要 `CONFIG_LV_FONT_FMT_TXT_LARGE`（字形偏移超出 16 位）。编入 `main` 组件。 |
+| [`fonts/gb2312.txt`](fonts/gb2312.txt) | UTF-8 文本列表，每行一个字符 | 完整 GB2312 字符集（6,763 个字符；首字节 B0–F7 × 尾字节 A1–FE），通过 python3 解码双字节范围生成；请勿手工编辑。由 [`fonts/gen-fonts.sh`](fonts/gen-fonts.sh) 作为 `app_font_cjk_20` 字符集使用；一致性契约见 `tests/test_mahjong_fonts.py`。 |
 
 ## 图片（images）
 

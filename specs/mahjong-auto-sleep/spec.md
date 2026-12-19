@@ -14,7 +14,7 @@ mahjong-auto-sleep capability delta: the mahjong app turns the screen off and en
 
 The mahjong app SHALL turn the screen off and enter deep sleep after 30 000 ms (inclusive) of idle time since the last key event: backlight off and panel Sleep In are performed by `bsp_display_prepare_deep_sleep()`, followed by `esp_deep_sleep_start()`. Idle time SHALL be computed from key-event timestamps (every key event reports through `on_key`), and the polling granularity SHALL NOT exceed 1 s.
 
-#### Scenario: Sleeps after 10 s of no input
+#### Scenario: Sleeps after 30 s of no input
 
 - **WHEN** the device rests on mahjong HOME with no key event for 30 000 ms
 - **THEN** the backlight turns off, the panel enters Sleep In, and the chip enters deep sleep (current drops to deep-sleep level)

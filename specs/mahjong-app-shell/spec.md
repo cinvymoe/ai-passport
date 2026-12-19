@@ -26,7 +26,7 @@ The system SHALL, after `app_main` completes BSP/LVGL initialization, enter the 
 
 ### Requirement: R2 Battery Level Indicator
 
-The HOME page SHALL display the battery state of charge in its top-right corner as a percentage string obtained from `bsp_battery_soc()` (`components/bsp/include/bsp_battery.h:16`). The value SHALL refresh at least every 5 seconds via an `lv_timer`, SHALL render in red when below 20 %, and SHALL render as `--` when `bsp_battery_soc()` returns -1. The timer MUST be deleted before the page is destroyed.
+The HOME page SHALL display the battery state of charge in its top-right corner as a percentage string obtained from `bsp_battery_soc()` (`components/bsp/include/bsp_battery.h`). The value SHALL refresh at least every 5 seconds via an `lv_timer`, SHALL render in red when below 20 %, and SHALL render as `--` when `bsp_battery_soc()` returns -1. The timer MUST be deleted before the page is destroyed.
 
 #### Scenario: Normal level
 
@@ -45,7 +45,7 @@ The HOME page SHALL display the battery state of charge in its top-right corner 
 
 ### Requirement: R3 Home Focus Indicator Follows Navigation
 
-On the HOME page the gold focus highlight SHALL be applied to exactly the currently focused menu entry (give-points, adjust, settings). Pressing UP or DOWN SHALL move the highlight to the newly focused entry in the same frame, using the existing `st_card_focus` focused-state style (`main/demo_mahjong.c:273`), and SHALL call `lv_obj_invalidate` on both the previously and newly focused objects.
+On the HOME page the gold focus highlight SHALL be applied to exactly the currently focused menu entry (give-points, adjust, settings). Pressing UP or DOWN SHALL move the highlight to the newly focused entry in the same frame, using the existing `st_card_focus` focused-state style, and SHALL call `lv_obj_invalidate` on both the previously and newly focused objects.
 
 #### Scenario: Move from give-points to adjust
 

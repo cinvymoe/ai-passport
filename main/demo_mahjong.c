@@ -193,7 +193,7 @@ static int mj_text_width_px(const char *s)
 /* ───────────────────────── 页面事件桥 ───────────────────────── */
 
 typedef enum {
-    MJ_EV_KEY = 0,       /* 按键(仅 CLICK;长按由 main 统一拦截回菜单) */
+    MJ_EV_KEY = 0,       /* 按键(仅 CLICK) */
     MJ_EV_FRAME,         /* mj_transfer 收帧(帧+rssi) */
     MJ_EV_QUIT,          /* stop 唤醒页面任务退出 */
     MJ_EV_REFRESH,       /* store_load 后刷新 HOME 分数/昵称 */
@@ -2071,7 +2071,7 @@ esp_err_t demo_mahjong_stop(void)
 
 void demo_mahjong_key(bsp_btn_t btn, bsp_btn_ev_t ev)
 {
-    /* 仅入队,处理在页面任务;长按由 main 统一拦截返回菜单 */
+    /* 仅入队,处理在页面任务 */
     if (ev != BSP_BTN_CLICK) return;
     mj_page_event_t e;
     memset(&e, 0, sizeof(e));

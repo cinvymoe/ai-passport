@@ -26,7 +26,7 @@ mahjong-app-shell 能力定义产品成为专用麻将记分器后的设备外�
 
 ### Requirement: R2 电量指示
 
-HOME 页 SHALL 在右上角显示电量荷电状态百分比字符串,取自 `bsp_battery_soc()`(`components/bsp/include/bsp_battery.h:16`)。数值 SHALL 通过 `lv_timer` 至少每 5 秒刷新,低于 20% 时 SHALL 以红色渲染,`bsp_battery_soc()` 返回 -1 时 SHALL 渲染为 `--`。该定时器 MUST 在页面销毁前删除。
+HOME 页 SHALL 在右上角显示电量荷电状态百分比字符串,取自 `bsp_battery_soc()`(`components/bsp/include/bsp_battery.h`)。数值 SHALL 通过 `lv_timer` 至少每 5 秒刷新,低于 20% 时 SHALL 以红色渲染,`bsp_battery_soc()` 返回 -1 时 SHALL 渲染为 `--`。该定时器 MUST 在页面销毁前删除。
 
 #### Scenario: 正常电量
 
@@ -45,7 +45,7 @@ HOME 页 SHALL 在右上角显示电量荷电状态百分比字符串,取自 `bs
 
 ### Requirement: R3 主页焦点指示随导航
 
-HOME 页的金色焦点高亮 SHALL 恰好落在当前聚焦的菜单项(给分、调整、设置)上。按 UP 或 DOWN SHALL 同帧把高亮移到新聚焦项,使用既有 `st_card_focus` 聚焦态样式(`main/demo_mahjong.c:273`),并 SHALL 对旧、新两个聚焦对象都调用 `lv_obj_invalidate`。
+HOME 页的金色焦点高亮 SHALL 恰好落在当前聚焦的菜单项(给分、调整、设置)上。按 UP 或 DOWN SHALL 同帧把高亮移到新聚焦项,使用既有 `st_card_focus` 聚焦态样式,并 SHALL 对旧、新两个聚焦对象都调用 `lv_obj_invalidate`。
 
 #### Scenario: 从给分移到调整
 

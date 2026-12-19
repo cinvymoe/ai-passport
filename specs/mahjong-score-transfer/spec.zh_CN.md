@@ -147,18 +147,60 @@ ESP-NOW/Wi-Fi 初始化 SHALL 复用 `demo_radio_nvs_prepare()` 与 `demo_radio_
 
 ### Requirement: R7 页面生命周期契约
 
-页面 SHALL 按 `main/demo.h` 的 `demo_entry_t` 契约实现并注册为 `DEMOS[]` 条目(名称 "Mahjong"):enter/exit 持 LVGL 锁,start/stop 不持锁启动/停止 ESP-NOW 与 Wi-Fi,key 回调非阻塞(仅入队/置事件);删屏前 SHALL 停止所有可访问 UI 的任务、定时器与回调。运行时行为 SHALL 由 `tests/test_demo_mahjong_runtime.c`(demo_stubs 模式)覆盖。
+页面 SHALL 以 `main/main.c` 中的单一页面描述符(`s_mahjong_page`)实现 `main/demo.h` 的 `demo_entry_t` 契约;`app_main` SHALL 在 BSP/LVGL 初始化后直接进入该页,不使用演示菜单或 `DEMOS[]` 表。enter/exit 持 LVGL 锁,start/stop 不持锁启动/停止 ESP-NOW 与 Wi-Fi,key 回调非阻塞(仅入队/置事件);删屏前 SHALL 停止所有可访问 UI 的任务、定时器与回调。运行时行为 SHALL 由 `tests/test_demo_mahjong_runtime.c`(demo_stubs 模式)覆盖。
 
-#### Scenario: 注册与进出
+#### Scenario: 直接启动与收尾
 
-- **WHEN** 构建固件并在菜单选择 Mahjong
-- **THEN** 页面进入可用,退出后菜单正常,再进无异常
+- **WHEN** 构建固件并启动,随后停止页面
+- **THEN** 页面被直接进入、无菜单可用且正常工作,停止后不残留任务、定时器或回调
 
 ### Requirement: R8 中文界面与字形覆盖
 
-页面 UI SHALL 使用中文文案,全部文案 SHALL 由 `assets/fonts/` 下按需字符集字体(`app_font_20`、`app_font_40`)渲染;字符清单 `mahjong-font-inventory.txt` 与 lv_font_conv 转换命令(含版本)SHALL 入库;交付前 SHALL 用字形探测(非 placeholder)验证每个用到的码点。菜单入口名 SHALL 为 ASCII("Mahjong"),不改动现有菜单字体。
+页面 UI SHALL 使用中文文案,由 `assets/fonts/` 下专用字体渲染(`app_font_20`、`app_font_40`,以及昵称界面使用的完整 GB2312 字体 `app_font_cjk_20`);字符清单 `mahjong-font-inventory.txt`、`gb2312.txt`,lv_font_conv 转换命令与版本(`fonts/gen-fonts.sh`,1.5.3),以及字形校验脚本(`tools/check_glyphs.py`、`tests/test_mahjong_fonts.py`)SHALL 入库;交付前 SHALL 用字形探测(非 placeholder)验证每个用到的码点。仅浏览器渲染的 captive-portal HTML SHALL 不纳入设备字体清单;不再依赖菜单入口名或菜单字体。
 
 #### Scenario: 无缺字
 
 - **WHEN** 页面渲染主屏/算分/发送/接收/调整/设置全部文案
 - **THEN** 每个 CJK 码点在所选字体中存在且非 placeholder 渲染
+
+### Requirement: R-ADJ1 调整帧编解码
+
+协议模块(`main/mahjong_proto.{c,h}`)SHALL 定义新帧类型 `MJ_FRAME_ADJUST = 3`,其载荷除公共头(`type`、`tid`)外携带:带符号调整量 `delta`(可为负)、发送方调整后的分数 `score`(可为负)以及发送方昵称 `name`(≤ 16 字节,规则同 `mj_frame_t`)。编码与解码 SHALL 精确往返,包括负的 `delta`/`score`,并 SHALL 按现有 OFFER/COMMITTED 帧的同一方式拒绝畸形载荷(CRC16 不匹配、长度错误、类型错误)。
+
+#### Scenario: 负 delta 往返
+
+- **WHEN** 对 `type=MJ_FRAME_ADJUST, tid=0xABCD, delta=-1000, score=29000, name="MJ-1A2B"` 的帧编码后再解码
+- **THEN** 所有字段与原始值一致
+
+#### Scenario: 损坏载荷被拒绝
+
+- **WHEN** 编码后翻转一个载荷字节
+- **THEN** 解码因 CRC16 校验失败
+
+### Requirement: R-ADJ2 调整时广播
+
+当用户在 ADJUST 页确认一次调整时(在 ±100/±1000 档位上按 OK,见 `adjust_key()`),设备 SHALL 将调整量应用到本地分数(既有行为),并 SHALL 通过 `mj_transfer_send_adjust()` 广播一帧 `MJ_FRAME_ADJUST`,携带新生成的随机 `tid`、实际应用的 `delta`、调整后的本地分数与本地昵称。广播 MUST NOT 阻塞按键回调路径;若传输层未运行,调整仍在本地生效且跳过广播。
+
+#### Scenario: +1000 调整触发广播
+
+- **WHEN** 本地分数为 30000 且用户确认 +1000
+- **THEN** 本地分数变为 31000,并广播一帧 `delta=1000, score=31000` 的 ADJUST 帧
+
+#### Scenario: 传输层已停止
+
+- **WHEN** 传输层已停止且用户确认 -100
+- **THEN** 本地分数减少 100 且不发送任何帧
+
+### Requirement: R-ADJ3 对家提醒弹窗
+
+收到 `MJ_FRAME_ADJUST` 帧时,设备 SHALL 按与 OFFER 相同的规则做 `tid` 去重;对于新 `tid`,SHALL 显示模态弹窗,展示对家昵称、带 ± 号的调整量以及对家调整后的分数(文案等价于"对家调整了 ±X 分,当前分数 Y")。弹窗 SHALL NOT 应用 RSSI 距离门限(提醒仅作通知)、SHALL NOT 修改本地分数,并 SHALL 可被 UP/DOWN/OK 任一键关闭。弹窗可见期间,收到的 OFFER 帧 SHALL 被丢弃(与现有 `handle_frame()` 接收路径一致,该路径在弹窗可见时丢弃收到的帧)。
+
+#### Scenario: 新调整提醒
+
+- **WHEN** 收到 `tid` 未出现过的 ADJUST 帧,`delta=-1000, score=29000, name="MJ-1A2B"`
+- **THEN** 弹窗显示 `MJ-1A2B`、`-1000` 与 `29000`,且本地分数不变
+
+#### Scenario: 重复 tid 被抑制
+
+- **WHEN** 同一 ADJUST 帧(`tid` 已见过)再次到达
+- **THEN** 不显示弹窗
