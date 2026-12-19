@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS "main.c"
+         "voice_state.c"
          "demo_navigation.c"
          "ui_pixel.c"
          "ui_pixel_math.c"
