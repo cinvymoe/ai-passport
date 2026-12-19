@@ -25,7 +25,7 @@
 #include "voice_ui.h"
 #include "voice_xiaozhi.h"
 
-#define VOICE_APP_QUEUE_DEPTH 16u
+#define VOICE_APP_QUEUE_DEPTH 8u
 #define VOICE_APP_TASK_STACK 8192u
 #define VOICE_APP_TASK_PRIORITY 5
 #define VOICE_APP_RECEIVE_TIMEOUT_MS 200
@@ -380,6 +380,13 @@ static void log_task_hwm(const char *name)
     }
     ESP_LOGI(TAG, "stack %s hwm=%lu", name,
              (unsigned long)uxTaskGetStackHighWaterMark(task));
+}
+
+static void log_stage_heap(const char *stage)
+{
+    ESP_LOGI(TAG, "heap after %s: free=%lu min=%lu", stage,
+             (unsigned long)esp_get_free_heap_size(),
+             (unsigned long)esp_get_minimum_free_heap_size());
 }
 
 static void log_diagnostics(void)
@@ -1050,6 +1057,7 @@ esp_err_t voice_app_start(void)
         ESP_LOGE(TAG, "event queue allocation failed");
         return ESP_ERR_NO_MEM;
     }
+    log_stage_heap("queue");
 
     voice_state_init(&s_state, &s_snap);
     s_snap.volume = VOICE_APP_INITIAL_VOLUME;
@@ -1066,6 +1074,7 @@ esp_err_t voice_app_start(void)
         return err;
     }
     ESP_LOGI(TAG, "nvs ready");
+    log_stage_heap("nvs");
 
     err = bsp_display_init();
     if (err != ESP_OK) {
@@ -1078,6 +1087,7 @@ esp_err_t voice_app_start(void)
     }
     bsp_display_backlight(100);
     ESP_LOGI(TAG, "display ready");
+    log_stage_heap("display");
 
     err = voice_ui_init();
     if (err != ESP_OK) {
@@ -1085,6 +1095,7 @@ esp_err_t voice_app_start(void)
         return err;
     }
     ESP_LOGI(TAG, "ui ready");
+    log_stage_heap("ui");
 
     {
         voice_net_config_t cfg = {0};
@@ -1100,6 +1111,7 @@ esp_err_t voice_app_start(void)
         return err;
     }
     ESP_LOGI(TAG, "net ready");
+    log_stage_heap("net");
 
     err = voice_input_init(input_cb, NULL);
     if (err != ESP_OK) {
@@ -1107,6 +1119,7 @@ esp_err_t voice_app_start(void)
         return err;
     }
     ESP_LOGI(TAG, "input ready");
+    log_stage_heap("input");
 
     err = voice_battery_init(battery_cb, NULL);
     if (err != ESP_OK) {
@@ -1114,6 +1127,7 @@ esp_err_t voice_app_start(void)
     } else {
         ESP_LOGI(TAG, "battery ready");
     }
+    log_stage_heap("battery");
 
     {
         voice_audio_config_t cfg = {0};
@@ -1128,6 +1142,7 @@ esp_err_t voice_app_start(void)
         return err;
     }
     ESP_LOGI(TAG, "audio ready");
+    log_stage_heap("audio");
 
     {
         voice_xiaozhi_config_t cfg = {0};
@@ -1142,6 +1157,7 @@ esp_err_t voice_app_start(void)
         return err;
     }
     ESP_LOGI(TAG, "xiaozhi ready");
+    log_stage_heap("xiaozhi");
 
     {
         app_event_t boot = {0};
@@ -1157,5 +1173,6 @@ esp_err_t voice_app_start(void)
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "app task started");
+    log_stage_heap("app task");
     return ESP_OK;
 }

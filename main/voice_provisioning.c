@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "esp_err.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -406,10 +407,12 @@ static esp_err_t dns_start(void)
 
     s_dns.done = xSemaphoreCreateBinary();
     if (s_dns.done == NULL) {
+        ESP_LOGE(TAG, "dns semaphore create failed: %s", esp_err_to_name(ESP_ERR_NO_MEM));
         return ESP_ERR_NO_MEM;
     }
     int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (fd < 0) {
+        ESP_LOGE(TAG, "dns socket failed: errno=%d", errno);
         vSemaphoreDelete(s_dns.done);
         s_dns.done = NULL;
         return ESP_FAIL;
@@ -428,6 +431,8 @@ static esp_err_t dns_start(void)
     addr.sin_port = htons(VOICE_PROV_DNS_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int bind_errno = errno;
+        ESP_LOGE(TAG, "dns bind port %d failed: errno=%d", VOICE_PROV_DNS_PORT, bind_errno);
         close(fd);
         vSemaphoreDelete(s_dns.done);
         s_dns.done = NULL;
@@ -443,6 +448,7 @@ static esp_err_t dns_start(void)
         s_dns.sock = -1;
         vSemaphoreDelete(s_dns.done);
         s_dns.done = NULL;
+        ESP_LOGE(TAG, "dns task create failed: %s", esp_err_to_name(ESP_ERR_NO_MEM));
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -455,19 +461,28 @@ static esp_err_t dns_start(void)
 static void provisioning_cleanup(void)
 {
     if (s_httpd != NULL) {
-        (void)httpd_stop(s_httpd);
+        esp_err_t stop_err = httpd_stop(s_httpd);
+        if (stop_err != ESP_OK) {
+            ESP_LOGW(TAG, "httpd stop failed: %s", esp_err_to_name(stop_err));
+        }
         s_httpd = NULL;
     }
     dns_stop();
     if (s_wifi_started) {
-        (void)esp_wifi_stop();
+        esp_err_t stop_err = esp_wifi_stop();
+        if (stop_err != ESP_OK) {
+            ESP_LOGW(TAG, "wifi stop failed: %s", esp_err_to_name(stop_err));
+        }
         s_wifi_started = false;
     }
     if (s_ap_netif != NULL) {
         esp_netif_destroy_default_wifi(s_ap_netif);
         s_ap_netif = NULL;
     }
-    (void)esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (mode_err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi restore STA mode failed: %s", esp_err_to_name(mode_err));
+    }
     memset(s_body, 0, sizeof(s_body));
     s_active = false;
     s_save_pending = false;
@@ -510,12 +525,15 @@ static esp_err_t copy_config(const voice_provisioning_config_t *cfg)
 
 esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
 {
+    const char *step = "config";
+
     if (s_active) {
+        ESP_LOGW(TAG, "provisioning already active: %s", esp_err_to_name(ESP_ERR_INVALID_STATE));
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = copy_config(cfg);
     if (err != ESP_OK) {
-        return err;
+        goto fail;
     }
 
     esp_log_level_set("httpd_uri", ESP_LOG_ERROR);
@@ -525,9 +543,11 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
     s_ap_netif = esp_netif_create_default_wifi_ap();
     if (s_ap_netif == NULL) {
         err = ESP_ERR_NO_MEM;
+        step = "create AP netif";
         goto fail;
     }
 
+    step = "set wifi mode APSTA";
     err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err != ESP_OK) {
         goto fail;
@@ -548,6 +568,7 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
     ap_cfg.ap.channel = 1;
     ap_cfg.ap.max_connection = 4;
     ap_cfg.ap.pmf_cfg.required = false;
+    step = "set AP wifi config";
     err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
     if (err != ESP_OK) {
         goto fail;
@@ -555,34 +576,52 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
 
     esp_netif_ip_info_t ip_info;
     memset(&ip_info, 0, sizeof(ip_info));
-    if (!esp_netif_str_to_ip4("192.168.4.1", &ip_info.ip) ||
-        !esp_netif_str_to_ip4("255.255.255.0", &ip_info.netmask) ||
-        !esp_netif_str_to_ip4("192.168.4.1", &ip_info.gw)) {
-        err = ESP_FAIL;
+    step = "parse AP IP address";
+    err = esp_netif_str_to_ip4("192.168.4.1", &ip_info.ip);
+    if (err != ESP_OK) {
         goto fail;
     }
-    (void)esp_netif_dhcps_stop(s_ap_netif);
+    step = "parse AP netmask";
+    err = esp_netif_str_to_ip4("255.255.255.0", &ip_info.netmask);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    step = "parse AP gateway";
+    err = esp_netif_str_to_ip4("192.168.4.1", &ip_info.gw);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+
+    esp_err_t dhcps_stop_err = esp_netif_dhcps_stop(s_ap_netif);
+    if (dhcps_stop_err != ESP_OK && dhcps_stop_err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_LOGW(TAG, "dhcp server stop failed: %s", esp_err_to_name(dhcps_stop_err));
+    }
+    step = "set AP IP info";
     err = esp_netif_set_ip_info(s_ap_netif, &ip_info);
     if (err != ESP_OK) {
         goto fail;
     }
+    step = "set captive portal URI";
     err = esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET,
                                  ESP_NETIF_CAPTIVEPORTAL_URI,
                                  s_redirect_url, strlen(s_redirect_url));
     if (err != ESP_OK) {
         goto fail;
     }
+    step = "start DHCP server";
     err = esp_netif_dhcps_start(s_ap_netif);
     if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
         goto fail;
     }
 
+    step = "start wifi";
     err = esp_wifi_start();
     if (err != ESP_OK) {
         goto fail;
     }
     s_wifi_started = true;
 
+    step = "start DNS server";
     err = dns_start();
     if (err != ESP_OK) {
         goto fail;
@@ -594,18 +633,22 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
     http_cfg.max_uri_handlers = 16;
     http_cfg.max_open_sockets = 4;
     http_cfg.lru_purge_enable = true;
+    step = "start HTTP server";
     err = httpd_start(&s_httpd, &http_cfg);
     if (err != ESP_OK) {
         s_httpd = NULL;
         goto fail;
     }
+    step = "register URI handler";
     for (size_t i = 0; i < sizeof(s_http_handlers) / sizeof(s_http_handlers[0]); i++) {
         err = httpd_register_uri_handler(s_httpd, &s_http_handlers[i]);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "register uri failed: %s", s_http_handlers[i].uri);
+            ESP_LOGE(TAG, "register uri failed: %s: %s", s_http_handlers[i].uri,
+                     esp_err_to_name(err));
             goto fail;
         }
     }
+    step = "register 404 handler";
     err = httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, not_found_handler);
     if (err != ESP_OK) {
         goto fail;
@@ -617,7 +660,7 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
     return ESP_OK;
 
 fail:
-    ESP_LOGE(TAG, "provisioning start failed: %s", esp_err_to_name(err));
+    ESP_LOGE(TAG, "provisioning start failed at %s: %s", step, esp_err_to_name(err));
     provisioning_cleanup();
     memset(&s_cfg, 0, sizeof(s_cfg));
     return err;

@@ -14,10 +14,10 @@ extern "C" {
 #define VOICE_AUDIO_FALLBACK_RATE_HZ      16000u
 #define VOICE_AUDIO_MAX_PACKET_BYTES      1536u
 #define VOICE_AUDIO_QUEUE_DEPTH           12u
-#define VOICE_AUDIO_RING_BYTES            4096u
+#define VOICE_AUDIO_RING_BYTES            2880u
 #define VOICE_AUDIO_WRITE_CHUNK_MS        20u
 #define VOICE_AUDIO_DMA_MARGIN_MS         80u
-#define VOICE_AUDIO_TASK_STACK_BYTES      12288u
+#define VOICE_AUDIO_TASK_STACK_BYTES      16384u
 
 /* Pure helpers kept free of ESP-IDF headers so host tests can cover them. */
 

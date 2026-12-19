@@ -33,6 +33,27 @@ CONFIG_LV_USE_CLIB_MALLOC=y
 # --- 系统 ---
 CONFIG_FREERTOS_HZ=1000
 
+# --- Memory / heap budget ---
+# ESP32-C3 has no PSRAM and the voice stack is created up front. Reclaim
+# startup heap for audio/xiaozhi stacks and keep TLS/Wi-Fi peaks bounded:
+#  - Wi-Fi static RX: 10 -> 4 buffers (~1.6 KB each). AMPDU RX/TX is disabled
+#    so the 6-buffer BA-window recommendation no longer applies.
+#  - Dynamic RX/TX: cap bursts at 16 buffers; allocated only on demand.
+#  - lwIP TCP window/send buffer: 5760 -> 2920 bytes; ample for Opus frames
+#    and small JSON control messages, and lowers TLS handshake peak.
+#  - mbedTLS: 8 KB input record buffer + variable buffer length; the largest
+#    server record observed in this app is the bootstrap JSON/WS frame.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=8
+CONFIG_LWIP_TCP_WND_DEFAULT=2920
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2920
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=8192
+CONFIG_MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH=y
+
 # --- Bluetooth LE / NimBLE ---
 # The voice robot provisions over SoftAP HTTP and does not use BLE. Disabling
 # BT/NimBLE saves RAM and flash; no demo BLE code remains in this application.

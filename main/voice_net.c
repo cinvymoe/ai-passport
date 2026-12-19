@@ -23,7 +23,7 @@ static const char *TAG = "voice_net";
 #define VOICE_NET_KEY_SSID "ssid"
 #define VOICE_NET_KEY_PASS "pass"
 
-#define VOICE_NET_TASK_STACK 4096
+#define VOICE_NET_TASK_STACK 6144
 #define VOICE_NET_TASK_PRIO 4
 #define VOICE_NET_QUEUE_DEPTH 16
 #define VOICE_NET_STA_MAX_ATTEMPTS 3
