@@ -104,6 +104,22 @@ run_static_checks() {
         tests/test_voice_state.c main/voice_state.c \
         -o "${test_dir}/test_voice_state"
     "${test_dir}/test_voice_state"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_audio_policy.c \
+        -o "${test_dir}/test_voice_audio_policy"
+    "${test_dir}/test_voice_audio_policy"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_audio_resample.c main/voice_audio_resample.c \
+        -o "${test_dir}/test_voice_audio_resample"
+    "${test_dir}/test_voice_audio_resample"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_audio_ring.c main/voice_audio_ring.c \
+        -o "${test_dir}/test_voice_audio_ring"
+    "${test_dir}/test_voice_audio_ring"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_net_parse.c main/voice_net_parse.c \
+        -o "${test_dir}/test_voice_net_parse"
+    "${test_dir}/test_voice_net_parse"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"
