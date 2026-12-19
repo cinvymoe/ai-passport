@@ -33,13 +33,21 @@ typedef struct {
 
 /*
  * Initializes the BSP audio path at a fixed format (24 kHz mono 16-bit when
- * supported, otherwise 16 kHz mono 16-bit), opens one Opus encoder (16 kHz
- * mono 60 ms) and one Opus decoder (selected playback rate), and starts the
- * capture and playback tasks. The format is never changed at runtime.
- * Call once after the scheduler is running. Returns ESP_ERR_INVALID_STATE if
- * already initialized.
+ * supported, otherwise 16 kHz mono 16-bit) and allocates the audio buffers and
+ * synchronization objects. Opus encoder/decoder instances and the capture /
+ * playback tasks are created lazily on first use and released again when a
+ * listen/playback session ends, keeping RAM free while idle or provisioning.
+ * The format is never changed at runtime. Call once after the scheduler is
+ * running. Returns ESP_ERR_INVALID_STATE if already initialized.
  */
 esp_err_t voice_audio_init(const voice_audio_config_t *cfg);
+
+/*
+ * Releases Opus state, tasks, buffers, queues and BSP codec objects. The module
+ * can be initialized again afterwards. Returns ESP_ERR_INVALID_STATE if not
+ * initialized and ESP_ERR_TIMEOUT if a task does not stop in time.
+ */
+esp_err_t voice_audio_deinit(void);
 
 /* Idempotent. Starts 16 kHz mono 60 ms Opus capture and send_opus calls. */
 esp_err_t voice_audio_start_listen(void);
@@ -87,9 +95,10 @@ typedef struct {
     uint32_t play_aborts;
     uint32_t capture_stack_hwm;   /* uxTaskGetStackHighWaterMark units, bytes on RISC-V */
     uint32_t playback_stack_hwm;  /* uxTaskGetStackHighWaterMark units, bytes on RISC-V */
-    uint32_t heap_before_opus;
-    uint32_t heap_after_opus;
+    uint32_t heap_before_init;
     uint32_t heap_after_init;
+    uint32_t enc_open_heap;
+    uint32_t dec_open_heap;
 } voice_audio_stats_t;
 
 void voice_audio_get_stats(voice_audio_stats_t *out);

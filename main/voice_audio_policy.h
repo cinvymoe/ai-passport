@@ -17,7 +17,8 @@ extern "C" {
 #define VOICE_AUDIO_RING_BYTES            2880u
 #define VOICE_AUDIO_WRITE_CHUNK_MS        20u
 #define VOICE_AUDIO_DMA_MARGIN_MS         80u
-#define VOICE_AUDIO_TASK_STACK_BYTES      16384u
+/* Active Opus encode/decode runs on these tasks; keep C3 soft-float headroom. */
+#define VOICE_AUDIO_TASK_STACK_BYTES      20480u
 
 /* Pure helpers kept free of ESP-IDF headers so host tests can cover them. */
 

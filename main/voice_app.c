@@ -50,6 +50,8 @@ static volatile bool s_accept_downlink;
 static bool s_listen_pending;
 static bool s_tts_stop_pending;
 static bool s_started;
+static bool s_audio_ready;
+static bool s_xiaozhi_ready;
 static uint32_t s_event_drops;
 static int s_last_battery_soc = -2;
 static int s_last_battery_mv = -2;
@@ -127,6 +129,9 @@ static void post_errorf(const char *fmt, ...)
 static bool audio_send_opus(const uint8_t *data, size_t len, uint32_t timestamp_ms, void *ctx)
 {
     (void)ctx;
+    if (!s_xiaozhi_ready) {
+        return false;
+    }
     return voice_xiaozhi_send_opus(data, len, timestamp_ms) == ESP_OK;
 }
 
@@ -227,7 +232,7 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
 
     switch (ev->type) {
     case VOICE_XIAOZHI_EVENT_AUDIO_OPUS:
-        if (!s_accept_downlink || ev->data == NULL || ev->len == 0) {
+        if (!s_accept_downlink || !s_audio_ready || ev->data == NULL || ev->len == 0) {
             return;
         }
         (void)voice_audio_play_opus(ev->data, ev->len,
@@ -410,10 +415,13 @@ static void log_diagnostics(void)
              (unsigned long)st.play_aborts,
              (unsigned long)st.capture_stack_hwm,
              (unsigned long)st.playback_stack_hwm);
-    ESP_LOGI(TAG, "audio heap before=%lu after_opus=%lu after_init=%lu",
-             (unsigned long)st.heap_before_opus,
-             (unsigned long)st.heap_after_opus,
-             (unsigned long)st.heap_after_init);
+    ESP_LOGI(TAG, "audio heap init_before=%lu init_after=%lu enc_open=%lu dec_open=%lu",
+             (unsigned long)st.heap_before_init,
+             (unsigned long)st.heap_after_init,
+             (unsigned long)st.enc_open_heap,
+             (unsigned long)st.dec_open_heap);
+    ESP_LOGI(TAG, "modules ready audio=%d xiaozhi=%d", (int)s_audio_ready,
+             (int)s_xiaozhi_ready);
     ESP_LOGI(TAG, "stack voice_app hwm=%lu",
              (unsigned long)uxTaskGetStackHighWaterMark(NULL));
     log_task_hwm("voice_xz");
@@ -422,6 +430,82 @@ static void log_diagnostics(void)
     log_task_hwm("voice_battery");
     ESP_LOGI(TAG, "events dropped=%lu",
              (unsigned long)__atomic_load_n(&s_event_drops, __ATOMIC_RELAXED));
+}
+
+static esp_err_t ensure_xiaozhi_ready(void)
+{
+    if (s_xiaozhi_ready) {
+        return ESP_OK;
+    }
+    log_stage_heap("xiaozhi pre");
+
+    voice_xiaozhi_config_t cfg = {0};
+    cfg.on_event = xiaozhi_cb;
+    cfg.ctx = NULL;
+    cfg.task_stack_size = 0;
+    cfg.task_priority = 0;
+    esp_err_t err = voice_xiaozhi_init(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "xiaozhi init failed: %s", esp_err_to_name(err));
+        post_errorf("app: xiaozhi init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_xiaozhi_ready = true;
+    ESP_LOGI(TAG, "xiaozhi ready");
+    log_stage_heap("xiaozhi");
+    return ESP_OK;
+}
+
+static esp_err_t ensure_audio_ready(void)
+{
+    if (s_audio_ready) {
+        return ESP_OK;
+    }
+    log_stage_heap("audio pre");
+
+    voice_audio_config_t cfg = {0};
+    cfg.send_opus = audio_send_opus;
+    cfg.on_event = audio_cb;
+    cfg.ctx = NULL;
+    cfg.initial_volume = s_snap.volume;
+    esp_err_t err = voice_audio_init(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio init failed: %s", esp_err_to_name(err));
+        post_errorf("app: audio init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_audio_ready = true;
+    ESP_LOGI(TAG, "audio ready");
+    log_stage_heap("audio");
+    return ESP_OK;
+}
+
+static esp_err_t release_audio_xiaozhi_for_provisioning(void)
+{
+    s_accept_downlink = false;
+    s_listen_pending = false;
+    s_tts_stop_pending = false;
+
+    if (s_xiaozhi_ready) {
+        esp_err_t err = voice_xiaozhi_deinit();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "xiaozhi release failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        s_xiaozhi_ready = false;
+        ESP_LOGI(TAG, "xiaozhi released");
+    }
+    if (s_audio_ready) {
+        esp_err_t err = voice_audio_deinit();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "audio release failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        s_audio_ready = false;
+        ESP_LOGI(TAG, "audio released");
+    }
+    log_stage_heap("audio/xiaozhi release");
+    return ESP_OK;
 }
 
 static void dispatch_state_event(const voice_state_event_t *sev);
@@ -433,6 +517,11 @@ static void start_listening_now(void)
         return;
     }
     s_listen_pending = false;
+    if (!s_xiaozhi_ready || !s_audio_ready) {
+        s_listen_pending = true;
+        ESP_LOGW(TAG, "listen pending: modules not ready");
+        return;
+    }
 
     esp_err_t err = voice_xiaozhi_start_listening();
     if (err != ESP_OK) {
@@ -450,11 +539,15 @@ static void stop_session_for_reconnect(void)
     s_accept_downlink = false;
     s_listen_pending = false;
     s_tts_stop_pending = false;
-    voice_audio_abort_playback();
-    if (voice_audio_is_listening()) {
-        (void)voice_audio_stop_listen();
+    if (s_audio_ready) {
+        voice_audio_abort_playback();
+        if (voice_audio_is_listening()) {
+            (void)voice_audio_stop_listen();
+        }
     }
-    (void)voice_xiaozhi_stop_chat();
+    if (s_xiaozhi_ready) {
+        (void)voice_xiaozhi_stop_chat();
+    }
 }
 
 static void dispatch_session(voice_session_state_t session)
@@ -479,6 +572,8 @@ static void execute_actions(uint32_t actions)
         esp_err_t err = voice_net_stop_provisioning();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "stop provisioning failed: %s", esp_err_to_name(err));
+        } else {
+            log_stage_heap("provisioning stop");
         }
     }
 
@@ -486,21 +581,34 @@ static void execute_actions(uint32_t actions)
         s_accept_downlink = false;
         s_listen_pending = false;
         s_tts_stop_pending = false;
-        voice_audio_abort_playback();
-        if (voice_audio_is_listening()) {
-            (void)voice_audio_stop_listen();
+        if (s_audio_ready) {
+            voice_audio_abort_playback();
+            if (voice_audio_is_listening()) {
+                (void)voice_audio_stop_listen();
+            }
         }
-        esp_err_t err = voice_xiaozhi_stop_chat();
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "stop chat failed: %s", esp_err_to_name(err));
+        if (s_xiaozhi_ready) {
+            esp_err_t err = voice_xiaozhi_stop_chat();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "stop chat failed: %s", esp_err_to_name(err));
+            }
         }
     }
 
     if (actions & VOICE_ACTION_START_PROVISIONING) {
-        esp_err_t err = voice_net_start_provisioning();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "start provisioning failed: %s", esp_err_to_name(err));
-            post_errorf("app: start provisioning failed: %s", esp_err_to_name(err));
+        log_stage_heap("provisioning pre");
+        esp_err_t release_err = release_audio_xiaozhi_for_provisioning();
+        if (release_err != ESP_OK) {
+            ESP_LOGE(TAG, "module release failed: %s", esp_err_to_name(release_err));
+            post_errorf("app: module release failed: %s", esp_err_to_name(release_err));
+        } else {
+            esp_err_t err = voice_net_start_provisioning();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "start provisioning failed: %s", esp_err_to_name(err));
+                post_errorf("app: start provisioning failed: %s", esp_err_to_name(err));
+            } else {
+                log_stage_heap("provisioning start");
+            }
         }
     }
 
@@ -513,38 +621,44 @@ static void execute_actions(uint32_t actions)
     }
 
     if (actions & VOICE_ACTION_REQUEST_XIAOZHI_INFO) {
-        esp_err_t err = voice_xiaozhi_request_info();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "request info failed: %s", esp_err_to_name(err));
-            post_errorf("app: request info failed: %s", esp_err_to_name(err));
+        if (ensure_xiaozhi_ready() == ESP_OK) {
+            esp_err_t err = voice_xiaozhi_request_info();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "request info failed: %s", esp_err_to_name(err));
+                post_errorf("app: request info failed: %s", esp_err_to_name(err));
+            }
         }
     }
 
     if (actions & VOICE_ACTION_START_CHAT) {
-        esp_err_t err = voice_xiaozhi_start_chat();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "start chat failed: %s", esp_err_to_name(err));
-            post_errorf("app: start chat failed: %s", esp_err_to_name(err));
-        } else {
-            err = voice_xiaozhi_open_audio_channel();
+        if (ensure_xiaozhi_ready() == ESP_OK && ensure_audio_ready() == ESP_OK) {
+            esp_err_t err = voice_xiaozhi_start_chat();
             if (err != ESP_OK) {
-                ESP_LOGE(TAG, "open audio channel failed: %s", esp_err_to_name(err));
-                post_errorf("app: open audio channel failed: %s", esp_err_to_name(err));
+                ESP_LOGE(TAG, "start chat failed: %s", esp_err_to_name(err));
+                post_errorf("app: start chat failed: %s", esp_err_to_name(err));
+            } else {
+                err = voice_xiaozhi_open_audio_channel();
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "open audio channel failed: %s", esp_err_to_name(err));
+                    post_errorf("app: open audio channel failed: %s", esp_err_to_name(err));
+                }
             }
         }
     }
 
     if (actions & VOICE_ACTION_STOP_LISTEN) {
         s_listen_pending = false;
-        if (voice_xiaozhi_is_audio_channel_open()) {
+        if (s_xiaozhi_ready && voice_xiaozhi_is_audio_channel_open()) {
             esp_err_t err = voice_xiaozhi_stop_listening();
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "stop listening request failed: %s", esp_err_to_name(err));
             }
         }
-        esp_err_t err = voice_audio_stop_listen();
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "audio stop listen failed: %s", esp_err_to_name(err));
+        if (s_audio_ready) {
+            esp_err_t err = voice_audio_stop_listen();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "audio stop listen failed: %s", esp_err_to_name(err));
+            }
         }
         ESP_LOGI(TAG, "listen stop");
     }
@@ -552,8 +666,10 @@ static void execute_actions(uint32_t actions)
     if (actions & VOICE_ACTION_ABORT_SPEAKING) {
         s_accept_downlink = false;
         s_tts_stop_pending = false;
-        voice_audio_abort_playback();
-        if (voice_xiaozhi_is_audio_channel_open()) {
+        if (s_audio_ready) {
+            voice_audio_abort_playback();
+        }
+        if (s_xiaozhi_ready && voice_xiaozhi_is_audio_channel_open()) {
             esp_err_t err = voice_xiaozhi_abort_speaking();
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "abort speaking request failed: %s", esp_err_to_name(err));
@@ -563,7 +679,8 @@ static void execute_actions(uint32_t actions)
     }
 
     if (actions & VOICE_ACTION_START_LISTEN) {
-        if (voice_xiaozhi_is_audio_channel_open()) {
+        if (s_xiaozhi_ready && s_audio_ready &&
+            voice_xiaozhi_is_audio_channel_open()) {
             start_listening_now();
         } else {
             s_listen_pending = true;
@@ -574,10 +691,12 @@ static void execute_actions(uint32_t actions)
     if (actions & VOICE_ACTION_RETRY) {
         ESP_LOGI(TAG, "retry");
         if (voice_net_is_connected()) {
-            esp_err_t err = voice_xiaozhi_request_info();
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "retry info failed: %s", esp_err_to_name(err));
-                post_errorf("app: retry info failed: %s", esp_err_to_name(err));
+            if (ensure_xiaozhi_ready() == ESP_OK) {
+                esp_err_t err = voice_xiaozhi_request_info();
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "retry info failed: %s", esp_err_to_name(err));
+                    post_errorf("app: retry info failed: %s", esp_err_to_name(err));
+                }
             }
         } else if (voice_net_has_credentials()) {
             esp_err_t err = voice_net_start();
@@ -586,16 +705,24 @@ static void execute_actions(uint32_t actions)
                 post_errorf("app: retry wifi failed: %s", esp_err_to_name(err));
             }
         } else {
-            esp_err_t err = voice_net_start_provisioning();
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "retry provisioning failed: %s", esp_err_to_name(err));
-                post_errorf("app: retry provisioning failed: %s", esp_err_to_name(err));
+            esp_err_t release_err = release_audio_xiaozhi_for_provisioning();
+            if (release_err != ESP_OK) {
+                ESP_LOGE(TAG, "module release failed: %s", esp_err_to_name(release_err));
+                post_errorf("app: module release failed: %s", esp_err_to_name(release_err));
+            } else {
+                esp_err_t err = voice_net_start_provisioning();
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "retry provisioning failed: %s", esp_err_to_name(err));
+                    post_errorf("app: retry provisioning failed: %s", esp_err_to_name(err));
+                }
             }
         }
     }
 
     if (actions & VOICE_ACTION_SET_VOLUME) {
-        voice_audio_set_volume(s_snap.volume);
+        if (s_audio_ready) {
+            voice_audio_set_volume(s_snap.volume);
+        }
         ESP_LOGI(TAG, "volume %u", (unsigned)s_snap.volume);
     }
 
@@ -636,6 +763,7 @@ static void handle_boot_done(const app_event_t *ev)
     sev.type = VOICE_EVENT_BOOT_DONE;
     sev.data.boot_done.has_wifi_credentials = ev->data.boot_done.has_wifi_credentials;
     sev.data.boot_done.wifi_connected = ev->data.boot_done.wifi_connected;
+    log_stage_heap("boot");
     dispatch_state_event(&sev);
 }
 
@@ -680,19 +808,23 @@ static void handle_wifi_state(const app_event_t *ev)
         } else {
             ESP_LOGI(TAG, "wifi connected");
         }
+        log_stage_heap("wifi connected");
         break;
     }
     case APP_WIFI_PROVISIONING:
         sev.data.wifi_state = VOICE_WIFI_PROVISIONING;
         ESP_LOGI(TAG, "provisioning AP ready SSID=%s", s_ap_ssid);
+        log_stage_heap("provisioning AP");
         break;
     case APP_WIFI_PROVISIONING_SAVED:
         sev.data.wifi_state = VOICE_WIFI_PROVISIONING_SAVED;
         ESP_LOGI(TAG, "provisioning credentials saved");
+        log_stage_heap("provisioning saved");
         break;
     case APP_WIFI_ERROR:
         sev.data.wifi_state = VOICE_WIFI_ERROR;
         ESP_LOGW(TAG, "wifi connect failed; entering provisioning");
+        log_stage_heap("wifi error");
         break;
     default:
         return;
@@ -725,6 +857,7 @@ static void handle_xiaozhi_info(const app_event_t *ev)
               sizeof(sev.data.xiaozhi_info.error),
               ev->data.xiaozhi_info.error);
 
+    log_stage_heap("xiaozhi info");
     dispatch_state_event(&sev);
 
     if (s_snap.state == VOICE_STATE_ACTIVATING) {
@@ -772,6 +905,7 @@ static void handle_session(const app_event_t *ev)
 {
     if (ev->data.session_connected) {
         if (s_snap.state == VOICE_STATE_CONNECTING) {
+            log_stage_heap("session");
             dispatch_session(VOICE_SESSION_CONNECTED);
         } else {
             ESP_LOGI(TAG, "session connected event ignored in state %s",
@@ -809,7 +943,7 @@ static void handle_audio_channel(const app_event_t *ev)
 
     ESP_LOGI(TAG, "audio channel closed");
     s_listen_pending = false;
-    if (voice_audio_is_listening()) {
+    if (s_audio_ready && voice_audio_is_listening()) {
         (void)voice_audio_stop_listen();
     }
     if (s_snap.state == VOICE_STATE_IDLE || s_snap.state == VOICE_STATE_LISTENING ||
@@ -832,7 +966,7 @@ static void handle_tts_state(const app_event_t *ev)
         s_accept_downlink = true;
         s_tts_stop_pending = false;
         s_listen_pending = false;
-        if (voice_audio_is_listening()) {
+        if (s_audio_ready && voice_audio_is_listening()) {
             (void)voice_audio_stop_listen();
         }
         ESP_LOGI(TAG, "tts start");
@@ -844,7 +978,7 @@ static void handle_tts_state(const app_event_t *ev)
             return;
         }
         s_accept_downlink = false;
-        if (voice_audio_is_playing()) {
+        if (s_audio_ready && voice_audio_is_playing()) {
             s_tts_stop_pending = true;
             ESP_LOGI(TAG, "tts stop (waiting playback)");
             return;
@@ -1061,6 +1195,8 @@ esp_err_t voice_app_start(void)
 
     voice_state_init(&s_state, &s_snap);
     s_snap.volume = VOICE_APP_INITIAL_VOLUME;
+    s_audio_ready = false;
+    s_xiaozhi_ready = false;
 
     esp_err_t err = init_ap_config();
     if (err != ESP_OK) {
@@ -1128,36 +1264,6 @@ esp_err_t voice_app_start(void)
         ESP_LOGI(TAG, "battery ready");
     }
     log_stage_heap("battery");
-
-    {
-        voice_audio_config_t cfg = {0};
-        cfg.send_opus = audio_send_opus;
-        cfg.on_event = audio_cb;
-        cfg.ctx = NULL;
-        cfg.initial_volume = s_snap.volume;
-        err = voice_audio_init(&cfg);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "audio init failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    ESP_LOGI(TAG, "audio ready");
-    log_stage_heap("audio");
-
-    {
-        voice_xiaozhi_config_t cfg = {0};
-        cfg.on_event = xiaozhi_cb;
-        cfg.ctx = NULL;
-        cfg.task_stack_size = 0;
-        cfg.task_priority = 0;
-        err = voice_xiaozhi_init(&cfg);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "xiaozhi init failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    ESP_LOGI(TAG, "xiaozhi ready");
-    log_stage_heap("xiaozhi");
 
     {
         app_event_t boot = {0};
