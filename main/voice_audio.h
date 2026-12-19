@@ -1,0 +1,99 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    VOICE_AUDIO_EV_LISTEN_STARTED = 0,
+    VOICE_AUDIO_EV_LISTEN_STOPPED,
+    VOICE_AUDIO_EV_PLAYBACK_DONE,
+    VOICE_AUDIO_EV_ERROR,
+} voice_audio_event_t;
+
+typedef struct {
+    /* Called from the capture task with one 60 ms Opus frame. Must be non-blocking. */
+    bool (*send_opus)(const uint8_t *data, size_t len, uint32_t timestamp_ms, void *ctx);
+    /*
+     * Called from an audio task; do lightweight work only. May be NULL.
+     * Do not call voice_audio_start_listen()/voice_audio_stop_listen() from
+     * LISTEN_* events synchronously (they wait for the same task); forward the
+     * event to another task instead.
+     */
+    void (*on_event)(voice_audio_event_t ev, void *ctx);
+    void *ctx;
+    uint8_t initial_volume; /* 0..100, values above 100 are clamped */
+} voice_audio_config_t;
+
+/*
+ * Initializes the BSP audio path at a fixed format (24 kHz mono 16-bit when
+ * supported, otherwise 16 kHz mono 16-bit), opens one Opus encoder (16 kHz
+ * mono 60 ms) and one Opus decoder (selected playback rate), and starts the
+ * capture and playback tasks. The format is never changed at runtime.
+ * Call once after the scheduler is running. Returns ESP_ERR_INVALID_STATE if
+ * already initialized.
+ */
+esp_err_t voice_audio_init(const voice_audio_config_t *cfg);
+
+/* Idempotent. Starts 16 kHz mono 60 ms Opus capture and send_opus calls. */
+esp_err_t voice_audio_start_listen(void);
+
+/* Idempotent. Lets the in-flight frame finish, then emits LISTEN_STOPPED. */
+esp_err_t voice_audio_stop_listen(void);
+
+/*
+ * Non-blocking: validates, copies the Opus packet, and enqueues it. The
+ * decoder always outputs the fixed playback rate. sample_rate is metadata
+ * and must be 0 or a supported Opus rate (8000/12000/16000/24000/48000).
+ * Packets larger than 1536 bytes are rejected. Returns ESP_OK, ESP_ERR_INVALID_STATE,
+ * ESP_ERR_INVALID_ARG, ESP_ERR_INVALID_SIZE, ESP_ERR_NO_MEM, or ESP_ERR_TIMEOUT
+ * when the queue is full (the new packet is dropped and counted).
+ */
+esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample_rate,
+                                uint32_t timestamp_ms);
+
+/* Drops queued and in-flight playback without blocking; suppresses PLAYBACK_DONE. */
+void voice_audio_abort_playback(void);
+
+/* Clamps to 0..100, stores the value, and applies it through BSP. */
+void voice_audio_set_volume(uint8_t percent);
+
+uint8_t voice_audio_get_volume(void);
+
+bool voice_audio_is_listening(void);
+
+bool voice_audio_is_playing(void);
+
+/* Additive diagnostics (not required by the integration contract). */
+typedef struct {
+    uint32_t playback_rate_hz;
+    uint32_t opus_in_size;
+    uint32_t opus_out_size;
+    uint32_t decode_buf_size;
+    uint32_t capture_frames;
+    uint32_t send_failures;
+    uint32_t capture_read_errors;
+    uint32_t encode_errors;
+    uint32_t play_queued;
+    uint32_t play_dropped;
+    uint32_t play_decode_errors;
+    uint32_t play_write_errors;
+    uint32_t play_aborts;
+    uint32_t capture_stack_hwm;   /* uxTaskGetStackHighWaterMark units, bytes on RISC-V */
+    uint32_t playback_stack_hwm;  /* uxTaskGetStackHighWaterMark units, bytes on RISC-V */
+    uint32_t heap_before_opus;
+    uint32_t heap_after_opus;
+    uint32_t heap_after_init;
+} voice_audio_stats_t;
+
+void voice_audio_get_stats(voice_audio_stats_t *out);
+
+#ifdef __cplusplus
+}
+#endif
