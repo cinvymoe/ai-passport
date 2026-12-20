@@ -647,24 +647,24 @@ static esp_err_t release_audio_xiaozhi_for_provisioning(void)
 static void dispatch_state_event(const voice_state_event_t *sev);
 static void execute_actions(uint32_t actions);
 
-static void start_listening_now(void)
+static bool start_listening_now(void)
 {
     if (s_snap.state != VOICE_STATE_LISTENING) {
-        return;
+        return true;
     }
     s_listen_pending = false;
     s_accept_downlink = false;
     if (!s_xiaozhi_ready || !s_audio_ready) {
         s_listen_pending = true;
         ESP_LOGW(TAG, "listen pending: modules not ready");
-        return;
+        return true;
     }
 
     esp_err_t err = voice_xiaozhi_start_listening();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "listen start request failed: %s", esp_err_to_name(err));
         post_errorf("xiaozhi: start_listening: %s", esp_err_to_name(err));
-        return;
+        return false;
     }
     err = voice_audio_start_listen();
     if (err != ESP_OK) {
@@ -674,10 +674,11 @@ static void start_listening_now(void)
         }
         ESP_LOGE(TAG, "audio listen start failed: %s", esp_err_to_name(err));
         post_errorf("audio: listen start failed: %s", esp_err_to_name(err));
-        return;
+        return false;
     }
     ESP_LOGI(TAG, "listen start");
     log_stage_heap("listen start");
+    return true;
 }
 
 static void stop_session_for_reconnect(void)
@@ -866,13 +867,19 @@ static void execute_actions(uint32_t actions)
         ESP_LOGI(TAG, "abort speaking");
     }
 
+    bool skip_ui_update = false;
+
     if (actions & VOICE_ACTION_START_LISTEN) {
-        /* The state is already LISTENING here; release any parent-message page
-         * before allocating the Opus encoder and capture task stack. */
-        refresh_ui();
+        /* Release the previous state/message page before stopping playback and
+         * allocating the Opus encoder/capture stack; create the listening page
+         * only afterwards via VOICE_ACTION_UPDATE_UI so UI widgets cannot sit
+         * between teardown and the large contiguous audio allocations. */
+        voice_ui_release_page();
         if (s_xiaozhi_ready && s_audio_ready &&
             voice_xiaozhi_is_audio_channel_open()) {
-            start_listening_now();
+            if (!start_listening_now()) {
+                skip_ui_update = true;
+            }
         } else {
             s_listen_pending = true;
             ESP_LOGI(TAG, "listen pending audio channel");
@@ -918,7 +925,7 @@ static void execute_actions(uint32_t actions)
         ESP_LOGI(TAG, "volume %u", (unsigned)s_snap.volume);
     }
 
-    if (actions & VOICE_ACTION_UPDATE_UI) {
+    if ((actions & VOICE_ACTION_UPDATE_UI) && !skip_ui_update) {
         refresh_ui();
     }
 }
@@ -1165,7 +1172,7 @@ static void handle_audio_channel(const app_event_t *ev)
     if (ev->data.audio_channel_open) {
         ESP_LOGI(TAG, "audio channel opened");
         if (s_snap.state == VOICE_STATE_LISTENING && s_listen_pending) {
-            start_listening_now();
+            (void)start_listening_now();
         }
         return;
     }
@@ -1391,6 +1398,9 @@ static void app_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_queue, &ev, pdMS_TO_TICKS(VOICE_APP_RECEIVE_TIMEOUT_MS)) == pdTRUE) {
             handle_app_event(&ev);
+        }
+        if (s_audio_ready) {
+            voice_audio_reap_playback();
         }
 
         int64_t now = now_ms();

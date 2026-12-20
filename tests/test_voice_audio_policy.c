@@ -46,7 +46,67 @@ int main(void)
     /* C3 soft-float Opus/SILK uses ~24 KB; 26,112 B keeps ~2 KB margin and
      * still fits the 26,624 B largest block seen after reconnect fragmentation. */
     assert(VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES == 26112u);
-    assert(VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES >= 24576u);
+    /* Field logs across short and 5,034-packet multi-round TTS show ~8,028 B
+     * peak playback stack usage; 16,384 B keeps >8 KB headroom. */
+    assert(VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES == 16384u);
+    assert(VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES >= 8028u + 6144u);
+
+    /* Playback task lifecycle state machine. */
+    voice_audio_playback_phase_t p = VOICE_AUDIO_PLAYBACK_IDLE;
+    assert(!voice_audio_playback_is_alive(p));
+    assert(!voice_audio_playback_needs_reap(p));
+    assert(voice_audio_playback_can_start(p));
+    assert(voice_audio_playback_accepts_packets(p));
+
+    /* Natural idle exit: IDLE -> RUNNING -> EXITED -> IDLE. */
+    p = voice_audio_playback_on_create(p);
+    assert(p == VOICE_AUDIO_PLAYBACK_RUNNING);
+    assert(voice_audio_playback_is_alive(p));
+    assert(!voice_audio_playback_needs_reap(p));
+    assert(!voice_audio_playback_can_start(p));
+    assert(voice_audio_playback_accepts_packets(p));
+
+    p = voice_audio_playback_on_task_exit(p);
+    assert(p == VOICE_AUDIO_PLAYBACK_EXITED);
+    assert(!voice_audio_playback_is_alive(p));
+    assert(voice_audio_playback_needs_reap(p));
+    assert(!voice_audio_playback_can_start(p));
+    assert(!voice_audio_playback_accepts_packets(p));
+
+    p = voice_audio_playback_on_reap(p);
+    assert(p == VOICE_AUDIO_PLAYBACK_IDLE);
+
+    /* Interrupt stop: IDLE -> RUNNING -> STOPPING -> EXITED -> IDLE. */
+    p = voice_audio_playback_on_create(p);
+    p = voice_audio_playback_on_stop_request(p);
+    assert(p == VOICE_AUDIO_PLAYBACK_STOPPING);
+    assert(voice_audio_playback_is_alive(p));
+    assert(!voice_audio_playback_needs_reap(p));
+    assert(!voice_audio_playback_can_start(p));
+    assert(!voice_audio_playback_accepts_packets(p));
+
+    p = voice_audio_playback_on_task_exit(p);
+    assert(p == VOICE_AUDIO_PLAYBACK_EXITED);
+    assert(voice_audio_playback_needs_reap(p));
+
+    p = voice_audio_playback_on_reap(p);
+    assert(p == VOICE_AUDIO_PLAYBACK_IDLE);
+
+    /* Invalid / idempotent transitions stay in their safe state. */
+    assert(voice_audio_playback_on_stop_request(VOICE_AUDIO_PLAYBACK_IDLE) ==
+           VOICE_AUDIO_PLAYBACK_IDLE);
+    assert(voice_audio_playback_on_stop_request(VOICE_AUDIO_PLAYBACK_EXITED) ==
+           VOICE_AUDIO_PLAYBACK_EXITED);
+    assert(voice_audio_playback_on_task_exit(VOICE_AUDIO_PLAYBACK_IDLE) ==
+           VOICE_AUDIO_PLAYBACK_IDLE);
+    assert(voice_audio_playback_on_reap(VOICE_AUDIO_PLAYBACK_RUNNING) ==
+           VOICE_AUDIO_PLAYBACK_RUNNING);
+    assert(voice_audio_playback_on_reap(VOICE_AUDIO_PLAYBACK_STOPPING) ==
+           VOICE_AUDIO_PLAYBACK_STOPPING);
+    assert(voice_audio_playback_on_create(VOICE_AUDIO_PLAYBACK_STOPPING) ==
+           VOICE_AUDIO_PLAYBACK_STOPPING);
+    assert(voice_audio_playback_on_create(VOICE_AUDIO_PLAYBACK_EXITED) ==
+           VOICE_AUDIO_PLAYBACK_EXITED);
 
     printf("voice audio policy tests: PASS\n");
     return 0;

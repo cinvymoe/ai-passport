@@ -87,6 +87,13 @@ uint32_t voice_audio_get_playback_rate(void);
 /* Drops queued and in-flight playback without blocking; suppresses PLAYBACK_DONE. */
 void voice_audio_abort_playback(void);
 
+/*
+ * Non-blocking reap of an exited playback task and its stack. Safe to call
+ * periodically from the application task so natural idle exits return heap
+ * promptly without relying on the FreeRTOS IDLE task.
+ */
+void voice_audio_reap_playback(void);
+
 /* Clamps to 0..100, stores the value, and applies it through BSP. */
 void voice_audio_set_volume(uint8_t percent);
 

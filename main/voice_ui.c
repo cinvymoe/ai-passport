@@ -1406,12 +1406,15 @@ static bool prepare_regular_page_locked(voice_ui_screen_t screen)
     }
     lv_obj_t *page = page_for_screen(screen);
     const uint32_t heap_after = esp_get_free_heap_size();
-    s_active_page_heap_used = heap_before > heap_after ? heap_before - heap_after : 0;
+    const int32_t heap_delta = (int32_t)heap_before - (int32_t)heap_after;
+    s_active_page_heap_used = heap_delta > 0 ? (uint32_t)heap_delta : 0u;
     set_hidden(page, false);
-    ESP_LOGI(TAG, "state page created: %s heap_used=%lu free=%lu min=%lu largest=%lu",
+    ESP_LOGI(TAG,
+             "state page created: %s heap_delta=%ld free_before=%lu free_after=%lu min=%lu largest=%lu",
              regular_screen_name(screen),
-             (unsigned long)s_active_page_heap_used,
-             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (long)heap_delta,
+             (unsigned long)heap_before,
+             (unsigned long)heap_after,
              (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     return true;
@@ -1701,6 +1704,22 @@ esp_err_t voice_ui_init(void)
     }
     bsp_lvgl_unlock();
     return err;
+}
+
+void voice_ui_release_page(void)
+{
+    if (!s_initialized) return;
+    if (!bsp_lvgl_lock(pdMS_TO_TICKS(200))) {
+        ESP_LOGW(TAG, "LVGL lock timeout; page release skipped");
+        return;
+    }
+    if (s_initialized) {
+        set_animation(false);
+        destroy_message_pages_locked();
+        destroy_regular_pages_locked();
+        s_current_screen = (voice_ui_screen_t)-1;
+    }
+    bsp_lvgl_unlock();
 }
 
 void voice_ui_apply(const voice_ui_model_t *model)

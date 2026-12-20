@@ -56,6 +56,13 @@ typedef struct {
 esp_err_t voice_ui_init(void);
 
 /*
+ * Release the currently loaded state or message page without creating a
+ * replacement page. Used before heavy audio teardown/allocation during state
+ * transitions so UI allocations cannot sit in the middle of codec/stack setup.
+ */
+void voice_ui_release_page(void);
+
+/*
  * Apply a model snapshot. Safe to call from any non-LVGL task before init
  * (returns immediately) and after init. Internally takes bsp_lvgl_lock() for up
  * to 200 ms and only updates existing widgets. Never call from an LVGL callback.
