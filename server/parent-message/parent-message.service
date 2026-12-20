@@ -1,0 +1,24 @@
+[Unit]
+Description=AI Passport parent-message relay server (HTTP/WS + edge-tts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/parent-message
+Environment=PARENT_MESSAGE_HOST=0.0.0.0
+Environment=PARENT_MESSAGE_PORT=18080
+Environment=PARENT_MESSAGE_DATA_DIR=/opt/parent-message/data
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/parent-message/venv/bin/python /opt/parent-message/app.py
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+KillSignal=SIGINT
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
