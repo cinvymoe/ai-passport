@@ -19,6 +19,13 @@ typedef enum {
     VOICE_UI_SCREEN_THINKING,
     VOICE_UI_SCREEN_SPEAKING,
     VOICE_UI_SCREEN_ERROR,
+    VOICE_UI_SCREEN_BIND,
+    VOICE_UI_SCREEN_BOUND,
+    VOICE_UI_SCREEN_UNREAD,
+    VOICE_UI_SCREEN_RECORDING,
+    VOICE_UI_SCREEN_PLAYING,
+    VOICE_UI_SCREEN_SENDING,
+    VOICE_UI_SCREEN_MSG_ERROR,
 } voice_ui_screen_t;
 
 typedef struct {
@@ -35,6 +42,10 @@ typedef struct {
     char ap_ssid[32];                /* provisioning hotspot SSID (ASCII) */
     char ap_password[32];            /* provisioning hotspot password (ASCII, may be empty) */
     char ap_url[48];                 /* provisioning page URL (ASCII) */
+    char bind_code[8];               /* 6-digit parent binding code (ASCII) */
+    char qr_uri[48];                 /* QR payload: aipassport://bind?code=... */
+    int32_t parent_count;            /* bound parent count for the bound screen */
+    int32_t unread_count;            /* unread parent message count for the unread screen */
 } voice_ui_model_t;
 
 /*

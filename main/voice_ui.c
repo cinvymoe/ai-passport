@@ -58,6 +58,34 @@ static const char *TAG = "voice_ui";
 #define VOICE_TXT_VOLUME            "音量"
 #define VOICE_TXT_EMPTY_DASH        "-"
 #define VOICE_TXT_ACT_EMPTY         "------"
+#define VOICE_TXT_STATUS_BIND       "等待绑定"
+#define VOICE_TXT_STATUS_BOUND      "已绑定"
+#define VOICE_TXT_STATUS_UNREAD     "有留言"
+#define VOICE_TXT_STATUS_RECORD     "正在录音"
+#define VOICE_TXT_STATUS_PLAY       "正在播放"
+#define VOICE_TXT_STATUS_SEND       "正在发送"
+#define VOICE_TXT_STATUS_MSG_ERROR  "发送失败"
+#define VOICE_TXT_BIND_CAPTION      "用家长端扫码绑定"
+#define VOICE_TXT_BIND_HINT         "等待家长绑定…"
+#define VOICE_TXT_BOUND_TITLE       "已绑定"
+#define VOICE_TXT_BOUND_HINT        "家长可以发送留言了"
+#define VOICE_TXT_PARENT_COUNT_UNIT "位家长"
+#define VOICE_TXT_UNREAD_TITLE      "有留言"
+#define VOICE_TXT_UNREAD_COUNT_UNIT "条未读"
+#define VOICE_TXT_UNREAD_HINT       "按 OK 重听，长按 OK 回复"
+#define VOICE_TXT_RECORD_TITLE      "正在录音…"
+#define VOICE_TXT_RECORD_HINT       "松开 OK 发送，最长 15 秒"
+#define VOICE_TXT_PLAY_TITLE        "正在播放留言"
+#define VOICE_TXT_PLAY_HINT         "按 OK 重听"
+#define VOICE_TXT_SEND_TITLE        "正在发送…"
+#define VOICE_TXT_MSG_ERROR_TITLE   "发送失败"
+#define VOICE_TXT_MSG_ERROR_HINT    "按 OK 重试，长按重新录音"
+#define VOICE_TXT_MSG_ERROR_UNKNOWN "操作失败"
+#define VOICE_TXT_ERR_UPLOAD        "发送失败，按 OK 重试"
+#define VOICE_TXT_ERR_RECORD_START  "无法开始录音"
+#define VOICE_TXT_ERR_RECORD_FAIL   "录音失败，请重试"
+#define VOICE_TXT_ERR_AUDIO_NOT_READY "音频未就绪"
+#define VOICE_TXT_ERR_TTS_NOT_READY "语音暂未就绪"
 // <<< VOICE_UI_TEXT_END
 
 static const char *const s_fixed_texts[] = {
@@ -96,6 +124,34 @@ static const char *const s_fixed_texts[] = {
     VOICE_TXT_VOLUME,
     VOICE_TXT_EMPTY_DASH,
     VOICE_TXT_ACT_EMPTY,
+    VOICE_TXT_STATUS_BIND,
+    VOICE_TXT_STATUS_BOUND,
+    VOICE_TXT_STATUS_UNREAD,
+    VOICE_TXT_STATUS_RECORD,
+    VOICE_TXT_STATUS_PLAY,
+    VOICE_TXT_STATUS_SEND,
+    VOICE_TXT_STATUS_MSG_ERROR,
+    VOICE_TXT_BIND_CAPTION,
+    VOICE_TXT_BIND_HINT,
+    VOICE_TXT_BOUND_TITLE,
+    VOICE_TXT_BOUND_HINT,
+    VOICE_TXT_PARENT_COUNT_UNIT,
+    VOICE_TXT_UNREAD_TITLE,
+    VOICE_TXT_UNREAD_COUNT_UNIT,
+    VOICE_TXT_UNREAD_HINT,
+    VOICE_TXT_RECORD_TITLE,
+    VOICE_TXT_RECORD_HINT,
+    VOICE_TXT_PLAY_TITLE,
+    VOICE_TXT_PLAY_HINT,
+    VOICE_TXT_SEND_TITLE,
+    VOICE_TXT_MSG_ERROR_TITLE,
+    VOICE_TXT_MSG_ERROR_HINT,
+    VOICE_TXT_MSG_ERROR_UNKNOWN,
+    VOICE_TXT_ERR_UPLOAD,
+    VOICE_TXT_ERR_RECORD_START,
+    VOICE_TXT_ERR_RECORD_FAIL,
+    VOICE_TXT_ERR_AUDIO_NOT_READY,
+    VOICE_TXT_ERR_TTS_NOT_READY,
 };
 
 /* Original palette: deep navy canvas, cyan voice accent, amber attention. */
@@ -141,6 +197,13 @@ static lv_obj_t *s_page_listen;
 static lv_obj_t *s_page_think;
 static lv_obj_t *s_page_speak;
 static lv_obj_t *s_page_error;
+static lv_obj_t *s_page_bind;
+static lv_obj_t *s_page_bound;
+static lv_obj_t *s_page_unread;
+static lv_obj_t *s_page_recording;
+static lv_obj_t *s_page_playing;
+static lv_obj_t *s_page_sending;
+static lv_obj_t *s_page_msg_error;
 
 static lv_obj_t *s_boot_bar;
 static lv_obj_t *s_boot_status;
@@ -159,6 +222,14 @@ static lv_obj_t *s_listen_ring;
 static lv_obj_t *s_think_dots[3];
 static lv_obj_t *s_speak_ring;
 static lv_obj_t *s_error_detail;
+static lv_obj_t *s_bind_qr;
+static lv_obj_t *s_bind_code;
+static lv_obj_t *s_bound_detail;
+static lv_obj_t *s_unread_detail;
+static lv_obj_t *s_recording_ring;
+static lv_obj_t *s_playing_ring;
+static lv_obj_t *s_sending_ring;
+static lv_obj_t *s_msg_error_detail;
 
 static lv_timer_t *s_anim_timer;
 static bool s_anim_running;
@@ -169,6 +240,7 @@ static int s_shown_battery = -2;
 static int s_shown_volume = -1;
 static int s_shown_wifi = -1;
 static int s_prov_pass_shown = -1;
+static char s_shown_qr_uri[48];
 
 static bool font_has_glyph(const lv_font_t *font, uint32_t codepoint)
 {
@@ -394,6 +466,13 @@ static const char *default_status(voice_ui_screen_t screen)
     case VOICE_UI_SCREEN_THINKING: return VOICE_TXT_STATUS_THINK;
     case VOICE_UI_SCREEN_SPEAKING: return VOICE_TXT_STATUS_SPEAK;
     case VOICE_UI_SCREEN_ERROR: return VOICE_TXT_STATUS_ERROR;
+    case VOICE_UI_SCREEN_BIND: return VOICE_TXT_STATUS_BIND;
+    case VOICE_UI_SCREEN_BOUND: return VOICE_TXT_STATUS_BOUND;
+    case VOICE_UI_SCREEN_UNREAD: return VOICE_TXT_STATUS_UNREAD;
+    case VOICE_UI_SCREEN_RECORDING: return VOICE_TXT_STATUS_RECORD;
+    case VOICE_UI_SCREEN_PLAYING: return VOICE_TXT_STATUS_PLAY;
+    case VOICE_UI_SCREEN_SENDING: return VOICE_TXT_STATUS_SEND;
+    case VOICE_UI_SCREEN_MSG_ERROR: return VOICE_TXT_STATUS_MSG_ERROR;
     default: return VOICE_TXT_STATUS_BOOT;
     }
 }
@@ -410,6 +489,13 @@ static lv_obj_t *page_for_screen(voice_ui_screen_t screen)
     case VOICE_UI_SCREEN_THINKING: return s_page_think;
     case VOICE_UI_SCREEN_SPEAKING: return s_page_speak;
     case VOICE_UI_SCREEN_ERROR: return s_page_error;
+    case VOICE_UI_SCREEN_BIND: return s_page_bind;
+    case VOICE_UI_SCREEN_BOUND: return s_page_bound;
+    case VOICE_UI_SCREEN_UNREAD: return s_page_unread;
+    case VOICE_UI_SCREEN_RECORDING: return s_page_recording;
+    case VOICE_UI_SCREEN_PLAYING: return s_page_playing;
+    case VOICE_UI_SCREEN_SENDING: return s_page_sending;
+    case VOICE_UI_SCREEN_MSG_ERROR: return s_page_msg_error;
     default: return s_page_boot;
     }
 }
@@ -420,7 +506,10 @@ static bool screen_is_animated(voice_ui_screen_t screen)
            screen == VOICE_UI_SCREEN_CONNECTING ||
            screen == VOICE_UI_SCREEN_LISTENING ||
            screen == VOICE_UI_SCREEN_THINKING ||
-           screen == VOICE_UI_SCREEN_SPEAKING;
+           screen == VOICE_UI_SCREEN_SPEAKING ||
+           screen == VOICE_UI_SCREEN_RECORDING ||
+           screen == VOICE_UI_SCREEN_PLAYING ||
+           screen == VOICE_UI_SCREEN_SENDING;
 }
 
 static void clear_ui_pointers(void)
@@ -442,6 +531,13 @@ static void clear_ui_pointers(void)
     s_page_think = NULL;
     s_page_speak = NULL;
     s_page_error = NULL;
+    s_page_bind = NULL;
+    s_page_bound = NULL;
+    s_page_unread = NULL;
+    s_page_recording = NULL;
+    s_page_playing = NULL;
+    s_page_sending = NULL;
+    s_page_msg_error = NULL;
     s_boot_bar = NULL;
     s_boot_status = NULL;
     s_boot_detail = NULL;
@@ -461,6 +557,15 @@ static void clear_ui_pointers(void)
     s_think_dots[2] = NULL;
     s_speak_ring = NULL;
     s_error_detail = NULL;
+    s_bind_qr = NULL;
+    s_bind_code = NULL;
+    s_bound_detail = NULL;
+    s_unread_detail = NULL;
+    s_recording_ring = NULL;
+    s_playing_ring = NULL;
+    s_sending_ring = NULL;
+    s_msg_error_detail = NULL;
+    s_shown_qr_uri[0] = '\0';
     s_anim_timer = NULL;
 }
 
@@ -484,6 +589,24 @@ static void ui_anim_timer_cb(lv_timer_t *timer)
     case VOICE_UI_SCREEN_SPEAKING:
         if (s_speak_ring != NULL) {
             lv_obj_set_style_border_opa(s_speak_ring,
+                (s_anim_phase & 1u) ? LV_OPA_COVER : LV_OPA_60, 0);
+        }
+        break;
+    case VOICE_UI_SCREEN_RECORDING:
+        if (s_recording_ring != NULL) {
+            lv_obj_set_style_border_opa(s_recording_ring,
+                (s_anim_phase & 1u) ? LV_OPA_COVER : LV_OPA_60, 0);
+        }
+        break;
+    case VOICE_UI_SCREEN_PLAYING:
+        if (s_playing_ring != NULL) {
+            lv_obj_set_style_border_opa(s_playing_ring,
+                (s_anim_phase & 1u) ? LV_OPA_COVER : LV_OPA_60, 0);
+        }
+        break;
+    case VOICE_UI_SCREEN_SENDING:
+        if (s_sending_ring != NULL) {
+            lv_obj_set_style_border_opa(s_sending_ring,
                 (s_anim_phase & 1u) ? LV_OPA_COVER : LV_OPA_60, 0);
         }
         break;
@@ -817,6 +940,85 @@ static void create_error_page(void)
     if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_ERROR_HINT);
 }
 
+static void create_bind_page(void)
+{
+    s_page_bind = create_page();
+    if (s_page_bind == NULL) return;
+
+    lv_obj_t *caption = create_label(s_page_bind, &voice_font_14, UI_COLOR_MUTED, 0, 0, 200, 17,
+                                     LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (caption != NULL) lv_label_set_text(caption, VOICE_TXT_BIND_CAPTION);
+    s_bind_qr = lv_qrcode_create(s_page_bind);
+    if (s_bind_qr != NULL) {
+        lv_obj_set_pos(s_bind_qr, 34, 20);
+        lv_qrcode_set_size(s_bind_qr, 132);
+        lv_qrcode_set_dark_color(s_bind_qr, lv_color_hex(0x000000));
+        lv_qrcode_set_light_color(s_bind_qr, lv_color_hex(0xFFFFFF));
+        lv_qrcode_set_quiet_zone(s_bind_qr, true);
+        lv_obj_remove_flag(s_bind_qr, LV_OBJ_FLAG_CLICKABLE);
+    }
+    s_bind_code = create_label(s_page_bind, &voice_font_28, UI_COLOR_TEXT, 0, 154, 200, 34,
+                               LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_t *hint = create_label(s_page_bind, &voice_font_14, UI_COLOR_MUTED, 0, 190, 200, 17,
+                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_BIND_HINT);
+}
+
+static void create_bound_page(void)
+{
+    s_page_bound = create_page();
+    if (s_page_bound == NULL) return;
+
+    lv_obj_t *ring = create_ring(s_page_bound, 66, 2, 68, 68, UI_COLOR_GREEN, 4);
+    (void)ring;
+    lv_obj_t *title = create_label(s_page_bound, &voice_font_28, UI_COLOR_TEXT, 0, 76, 200, 34,
+                                   LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (title != NULL) lv_label_set_text(title, VOICE_TXT_BOUND_TITLE);
+    s_bound_detail = create_label(s_page_bound, &voice_font_16, UI_COLOR_CYAN, 0, 120, 200, 20,
+                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_t *hint = create_label(s_page_bound, &voice_font_16, UI_COLOR_MUTED, 0, 176, 200, 20,
+                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_BOUND_HINT);
+}
+
+static void create_unread_page(void)
+{
+    s_page_unread = create_page();
+    if (s_page_unread == NULL) return;
+
+    lv_obj_t *ring = create_ring(s_page_unread, 60, 4, 80, 80, UI_COLOR_AMBER, 4);
+    (void)ring;
+    lv_obj_t *title = create_label(s_page_unread, &voice_font_28, UI_COLOR_TEXT, 0, 92, 200, 34,
+                                   LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (title != NULL) lv_label_set_text(title, VOICE_TXT_UNREAD_TITLE);
+    s_unread_detail = create_label(s_page_unread, &voice_font_20, UI_COLOR_CYAN, 0, 132, 200, 28,
+                                   LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_t *hint = create_label(s_page_unread, &voice_font_14, UI_COLOR_MUTED, 0, 174, 200, 17,
+                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_UNREAD_HINT);
+}
+
+static void create_msg_error_page(void)
+{
+    s_page_msg_error = create_page();
+    if (s_page_msg_error == NULL) return;
+
+    lv_obj_t *ring = create_ring(s_page_msg_error, 66, 2, 68, 68, UI_COLOR_RED, 4);
+    (void)ring;
+    lv_obj_t *mark = create_label(s_page_msg_error, &voice_font_28, UI_COLOR_RED, 66, 19, 68, 34,
+                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (mark != NULL) lv_label_set_text(mark, "!");
+    lv_obj_t *title = create_label(s_page_msg_error, &voice_font_28, UI_COLOR_TEXT, 0, 76, 200, 34,
+                                   LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (title != NULL) lv_label_set_text(title, VOICE_TXT_MSG_ERROR_TITLE);
+    s_msg_error_detail = create_label(s_page_msg_error, &voice_font_16, UI_COLOR_TEXT,
+                                      0, 116, 200, 50, LV_TEXT_ALIGN_CENTER,
+                                      LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_t *hint = create_label(s_page_msg_error, &voice_font_16, UI_COLOR_AMBER, 0, 186, 200, 20,
+                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_MSG_ERROR_HINT);
+}
+
 static esp_err_t create_ui_locked(void)
 {
     lv_obj_t *root = lv_screen_active();
@@ -847,6 +1049,19 @@ static esp_err_t create_ui_locked(void)
                       VOICE_TXT_SPEAK_TITLE, UI_COLOR_CYAN,
                       VOICE_TXT_SPEAK_HINT, UI_COLOR_MUTED, &voice_font_16);
     create_error_page();
+    create_bind_page();
+    create_bound_page();
+    create_unread_page();
+    create_voice_page(&s_page_recording, &s_recording_ring, UI_COLOR_RED,
+                      VOICE_TXT_RECORD_TITLE, UI_COLOR_TEXT,
+                      VOICE_TXT_RECORD_HINT, UI_COLOR_MUTED, &voice_font_16);
+    create_voice_page(&s_page_playing, &s_playing_ring, UI_COLOR_CYAN,
+                      VOICE_TXT_PLAY_TITLE, UI_COLOR_CYAN,
+                      VOICE_TXT_PLAY_HINT, UI_COLOR_MUTED, &voice_font_16);
+    create_voice_page(&s_page_sending, &s_sending_ring, UI_COLOR_AMBER,
+                      VOICE_TXT_SEND_TITLE, UI_COLOR_AMBER,
+                      VOICE_TXT_WAIT, UI_COLOR_MUTED, &voice_font_16);
+    create_msg_error_page();
 
     if (s_status_label == NULL || s_status_dot == NULL ||
         s_batt_pct == NULL || s_batt_body == NULL || s_batt_nub == NULL || s_batt_fill == NULL ||
@@ -860,6 +1075,13 @@ static esp_err_t create_ui_locked(void)
         s_act_hint == NULL || s_act_code == NULL || s_act_countdown == NULL ||
         s_idle_detail == NULL || s_listen_ring == NULL || s_speak_ring == NULL ||
         s_error_detail == NULL ||
+        s_page_bind == NULL || s_bind_qr == NULL || s_bind_code == NULL ||
+        s_page_bound == NULL || s_bound_detail == NULL ||
+        s_page_unread == NULL || s_unread_detail == NULL ||
+        s_page_recording == NULL || s_recording_ring == NULL ||
+        s_page_playing == NULL || s_playing_ring == NULL ||
+        s_page_sending == NULL || s_sending_ring == NULL ||
+        s_page_msg_error == NULL || s_msg_error_detail == NULL ||
         s_think_dots[0] == NULL || s_think_dots[1] == NULL || s_think_dots[2] == NULL) {
         ESP_LOGE(TAG, "UI object allocation failed");
         lv_obj_clean(root);
@@ -882,6 +1104,7 @@ static esp_err_t create_ui_locked(void)
     s_shown_volume = -1;
     s_shown_wifi = -1;
     s_prov_pass_shown = -1;
+    s_shown_qr_uri[0] = '\0';
     return ESP_OK;
 }
 
@@ -889,7 +1112,7 @@ static void apply_model_locked(const voice_ui_model_t *model)
 {
     voice_ui_screen_t screen = model->screen;
     const int screen_id = (int)model->screen;
-    if (screen_id < (int)VOICE_UI_SCREEN_BOOT || screen_id > (int)VOICE_UI_SCREEN_ERROR) {
+    if (screen_id < (int)VOICE_UI_SCREEN_BOOT || screen_id > (int)VOICE_UI_SCREEN_MSG_ERROR) {
         screen = VOICE_UI_SCREEN_BOOT;
     }
 
@@ -915,10 +1138,20 @@ static void apply_model_locked(const voice_ui_model_t *model)
         set_hidden(s_page_think, active_page != s_page_think);
         set_hidden(s_page_speak, active_page != s_page_speak);
         set_hidden(s_page_error, active_page != s_page_error);
+        set_hidden(s_page_bind, active_page != s_page_bind);
+        set_hidden(s_page_bound, active_page != s_page_bound);
+        set_hidden(s_page_unread, active_page != s_page_unread);
+        set_hidden(s_page_recording, active_page != s_page_recording);
+        set_hidden(s_page_playing, active_page != s_page_playing);
+        set_hidden(s_page_sending, active_page != s_page_sending);
+        set_hidden(s_page_msg_error, active_page != s_page_msg_error);
 
         if (s_boot_bar != NULL) lv_bar_set_value(s_boot_bar, 0, LV_ANIM_OFF);
         if (s_listen_ring != NULL) lv_obj_set_style_border_opa(s_listen_ring, LV_OPA_COVER, 0);
         if (s_speak_ring != NULL) lv_obj_set_style_border_opa(s_speak_ring, LV_OPA_COVER, 0);
+        if (s_recording_ring != NULL) lv_obj_set_style_border_opa(s_recording_ring, LV_OPA_COVER, 0);
+        if (s_playing_ring != NULL) lv_obj_set_style_border_opa(s_playing_ring, LV_OPA_COVER, 0);
+        if (s_sending_ring != NULL) lv_obj_set_style_border_opa(s_sending_ring, LV_OPA_COVER, 0);
         for (int i = 0; i < 3; i++) {
             if (s_think_dots[i] != NULL) {
                 lv_obj_set_style_bg_color(s_think_dots[i],
@@ -1009,6 +1242,39 @@ static void apply_model_locked(const voice_ui_model_t *model)
         copy_field(raw, sizeof(raw), model->detail, sizeof(model->detail));
         sanitize_text(&voice_font_16, raw, clean, sizeof(clean));
         set_text(s_error_detail, clean[0] != '\0' ? clean : VOICE_TXT_ERROR_UNKNOWN);
+        break;
+    case VOICE_UI_SCREEN_BIND: {
+        copy_field(raw, sizeof(raw), model->bind_code, sizeof(model->bind_code));
+        sanitize_text(&voice_font_28, raw, clean, sizeof(clean));
+        set_text(s_bind_code, clean[0] != '\0' ? clean : VOICE_TXT_ACT_EMPTY);
+        if (model->qr_uri[0] != '\0' && strcmp(s_shown_qr_uri, model->qr_uri) != 0) {
+            (void)lv_qrcode_update(s_bind_qr, model->qr_uri, (uint32_t)strlen(model->qr_uri));
+            strlcpy(s_shown_qr_uri, model->qr_uri, sizeof(s_shown_qr_uri));
+        }
+        break;
+    }
+    case VOICE_UI_SCREEN_BOUND: {
+        char line[32];
+        snprintf(line, sizeof(line), "%ld %s", (long)model->parent_count,
+                 VOICE_TXT_PARENT_COUNT_UNIT);
+        set_text(s_bound_detail, line);
+        break;
+    }
+    case VOICE_UI_SCREEN_UNREAD: {
+        char line[32];
+        snprintf(line, sizeof(line), "%ld %s", (long)model->unread_count,
+                 VOICE_TXT_UNREAD_COUNT_UNIT);
+        set_text(s_unread_detail, line);
+        break;
+    }
+    case VOICE_UI_SCREEN_RECORDING:
+    case VOICE_UI_SCREEN_PLAYING:
+    case VOICE_UI_SCREEN_SENDING:
+        break;
+    case VOICE_UI_SCREEN_MSG_ERROR:
+        copy_field(raw, sizeof(raw), model->detail, sizeof(model->detail));
+        sanitize_text(&voice_font_16, raw, clean, sizeof(clean));
+        set_text(s_msg_error_detail, clean[0] != '\0' ? clean : VOICE_TXT_MSG_ERROR_UNKNOWN);
         break;
     default:
         break;
