@@ -867,6 +867,9 @@ static void execute_actions(uint32_t actions)
     }
 
     if (actions & VOICE_ACTION_START_LISTEN) {
+        /* The state is already LISTENING here; release any parent-message page
+         * before allocating the Opus encoder and capture task stack. */
+        refresh_ui();
         if (s_xiaozhi_ready && s_audio_ready &&
             voice_xiaozhi_is_audio_channel_open()) {
             start_listening_now();

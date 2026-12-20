@@ -27,7 +27,12 @@ static const char *TAG = "voice_msg";
 #define VOICE_MESSAGE_NVS_KEY_BOUND "bound"
 #define VOICE_MESSAGE_NVS_KEY_PARENT_COUNT "parent_count"
 
-#define VOICE_MESSAGE_TASK_STACK 7168u
+/*
+ * Field HWM with the original 7168 B stack was 3484 B free (~3684 B peak),
+ * including HTTP polling and message handling. Keep ~2.4 KB headroom for
+ * future HTTP/PCM call depth while releasing 1 KB of resident heap.
+ */
+#define VOICE_MESSAGE_TASK_STACK 6144u
 #define VOICE_MESSAGE_TASK_PRIORITY 4
 #define VOICE_MESSAGE_LOOP_MS 100u
 #define VOICE_MESSAGE_HTTP_TIMEOUT_MS 8000

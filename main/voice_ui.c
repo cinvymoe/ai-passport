@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "bsp_display.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -241,6 +242,7 @@ static bool s_anim_running;
 static uint32_t s_anim_phase;
 static bool s_initialized;
 static voice_ui_screen_t s_current_screen;
+static voice_ui_screen_t s_message_page_screen;
 static int s_shown_battery = -2;
 static int s_shown_volume = -1;
 static int s_shown_wifi = -1;
@@ -517,6 +519,36 @@ static bool screen_is_animated(voice_ui_screen_t screen)
            screen == VOICE_UI_SCREEN_SENDING;
 }
 
+static bool screen_is_message(voice_ui_screen_t screen)
+{
+    switch (screen) {
+    case VOICE_UI_SCREEN_BIND:
+    case VOICE_UI_SCREEN_BOUND:
+    case VOICE_UI_SCREEN_UNREAD:
+    case VOICE_UI_SCREEN_RECORDING:
+    case VOICE_UI_SCREEN_PLAYING:
+    case VOICE_UI_SCREEN_SENDING:
+    case VOICE_UI_SCREEN_MSG_ERROR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static const char *message_screen_name(voice_ui_screen_t screen)
+{
+    switch (screen) {
+    case VOICE_UI_SCREEN_BIND: return "bind";
+    case VOICE_UI_SCREEN_BOUND: return "bound";
+    case VOICE_UI_SCREEN_UNREAD: return "unread";
+    case VOICE_UI_SCREEN_RECORDING: return "recording";
+    case VOICE_UI_SCREEN_PLAYING: return "playing";
+    case VOICE_UI_SCREEN_SENDING: return "sending";
+    case VOICE_UI_SCREEN_MSG_ERROR: return "msg_error";
+    default: return "unknown";
+    }
+}
+
 static void clear_ui_pointers(void)
 {
     s_root = NULL;
@@ -572,6 +604,7 @@ static void clear_ui_pointers(void)
     s_sending_ring = NULL;
     s_msg_error_detail = NULL;
     s_shown_qr_uri[0] = '\0';
+    s_message_page_screen = (voice_ui_screen_t)-1;
     s_anim_timer = NULL;
 }
 
@@ -1050,6 +1083,124 @@ static void create_msg_error_page(void)
     if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_MSG_ERROR_HINT);
 }
 
+static void destroy_message_pages_locked(void)
+{
+    const voice_ui_screen_t created_screen = s_message_page_screen;
+    bool existed = false;
+
+    if (s_page_bind != NULL) {
+        lv_obj_delete(s_page_bind);
+        s_page_bind = NULL;
+        existed = true;
+    }
+    if (s_page_bound != NULL) {
+        lv_obj_delete(s_page_bound);
+        s_page_bound = NULL;
+        existed = true;
+    }
+    if (s_page_unread != NULL) {
+        lv_obj_delete(s_page_unread);
+        s_page_unread = NULL;
+        existed = true;
+    }
+    if (s_page_recording != NULL) {
+        lv_obj_delete(s_page_recording);
+        s_page_recording = NULL;
+        existed = true;
+    }
+    if (s_page_playing != NULL) {
+        lv_obj_delete(s_page_playing);
+        s_page_playing = NULL;
+        existed = true;
+    }
+    if (s_page_sending != NULL) {
+        lv_obj_delete(s_page_sending);
+        s_page_sending = NULL;
+        existed = true;
+    }
+    if (s_page_msg_error != NULL) {
+        lv_obj_delete(s_page_msg_error);
+        s_page_msg_error = NULL;
+        existed = true;
+    }
+
+    s_bind_qr = NULL;
+    s_bind_code = NULL;
+    s_bound_detail = NULL;
+    s_unread_detail = NULL;
+    s_recording_ring = NULL;
+    s_playing_ring = NULL;
+    s_sending_ring = NULL;
+    s_msg_error_detail = NULL;
+    s_shown_qr_uri[0] = '\0';
+    s_message_page_screen = (voice_ui_screen_t)-1;
+
+    if (existed) {
+        ESP_LOGI(TAG, "message page destroyed: %s free=%lu min=%lu largest=%lu",
+                 message_screen_name(created_screen),
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+}
+
+static bool create_message_page_locked(voice_ui_screen_t screen)
+{
+    const char *name = message_screen_name(screen);
+    bool ok = false;
+
+    s_message_page_screen = screen;
+    switch (screen) {
+    case VOICE_UI_SCREEN_BIND:
+        create_bind_page();
+        ok = s_page_bind != NULL && s_bind_qr != NULL && s_bind_code != NULL;
+        break;
+    case VOICE_UI_SCREEN_BOUND:
+        create_bound_page();
+        ok = s_page_bound != NULL && s_bound_detail != NULL;
+        break;
+    case VOICE_UI_SCREEN_UNREAD:
+        create_unread_page();
+        ok = s_page_unread != NULL && s_unread_detail != NULL;
+        break;
+    case VOICE_UI_SCREEN_RECORDING:
+        create_voice_page(&s_page_recording, &s_recording_ring, UI_COLOR_RED,
+                          VOICE_TXT_RECORD_TITLE, UI_COLOR_TEXT,
+                          VOICE_TXT_RECORD_HINT, UI_COLOR_MUTED, &voice_font_16);
+        ok = s_page_recording != NULL && s_recording_ring != NULL;
+        break;
+    case VOICE_UI_SCREEN_PLAYING:
+        create_voice_page(&s_page_playing, &s_playing_ring, UI_COLOR_CYAN,
+                          VOICE_TXT_PLAY_TITLE, UI_COLOR_CYAN,
+                          VOICE_TXT_PLAY_HINT, UI_COLOR_MUTED, &voice_font_16);
+        ok = s_page_playing != NULL && s_playing_ring != NULL;
+        break;
+    case VOICE_UI_SCREEN_SENDING:
+        create_voice_page(&s_page_sending, &s_sending_ring, UI_COLOR_AMBER,
+                          VOICE_TXT_SEND_TITLE, UI_COLOR_AMBER,
+                          VOICE_TXT_WAIT, UI_COLOR_MUTED, &voice_font_16);
+        ok = s_page_sending != NULL && s_sending_ring != NULL;
+        break;
+    case VOICE_UI_SCREEN_MSG_ERROR:
+        create_msg_error_page();
+        ok = s_page_msg_error != NULL && s_msg_error_detail != NULL;
+        break;
+    default:
+        return false;
+    }
+
+    if (!ok) {
+        ESP_LOGW(TAG, "message page allocation failed: %s", name);
+        destroy_message_pages_locked();
+        return false;
+    }
+    ESP_LOGI(TAG, "message page created: %s free=%lu min=%lu largest=%lu", name,
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return true;
+}
+
 static esp_err_t create_ui_locked(void)
 {
     lv_obj_t *root = lv_screen_active();
@@ -1080,19 +1231,6 @@ static esp_err_t create_ui_locked(void)
                       VOICE_TXT_SPEAK_TITLE, UI_COLOR_CYAN,
                       VOICE_TXT_SPEAK_HINT, UI_COLOR_MUTED, &voice_font_16);
     create_error_page();
-    create_bind_page();
-    create_bound_page();
-    create_unread_page();
-    create_voice_page(&s_page_recording, &s_recording_ring, UI_COLOR_RED,
-                      VOICE_TXT_RECORD_TITLE, UI_COLOR_TEXT,
-                      VOICE_TXT_RECORD_HINT, UI_COLOR_MUTED, &voice_font_16);
-    create_voice_page(&s_page_playing, &s_playing_ring, UI_COLOR_CYAN,
-                      VOICE_TXT_PLAY_TITLE, UI_COLOR_CYAN,
-                      VOICE_TXT_PLAY_HINT, UI_COLOR_MUTED, &voice_font_16);
-    create_voice_page(&s_page_sending, &s_sending_ring, UI_COLOR_AMBER,
-                      VOICE_TXT_SEND_TITLE, UI_COLOR_AMBER,
-                      VOICE_TXT_WAIT, UI_COLOR_MUTED, &voice_font_16);
-    create_msg_error_page();
     create_listen_cancel_tab();
 
     if (s_status_label == NULL || s_status_dot == NULL ||
@@ -1108,13 +1246,6 @@ static esp_err_t create_ui_locked(void)
         s_idle_detail == NULL || s_listen_ring == NULL || s_speak_ring == NULL ||
         s_listen_cancel_tab == NULL ||
         s_error_detail == NULL ||
-        s_page_bind == NULL || s_bind_qr == NULL || s_bind_code == NULL ||
-        s_page_bound == NULL || s_bound_detail == NULL ||
-        s_page_unread == NULL || s_unread_detail == NULL ||
-        s_page_recording == NULL || s_recording_ring == NULL ||
-        s_page_playing == NULL || s_playing_ring == NULL ||
-        s_page_sending == NULL || s_sending_ring == NULL ||
-        s_page_msg_error == NULL || s_msg_error_detail == NULL ||
         s_think_dots[0] == NULL || s_think_dots[1] == NULL || s_think_dots[2] == NULL) {
         ESP_LOGE(TAG, "UI object allocation failed");
         lv_obj_clean(root);
@@ -1133,6 +1264,7 @@ static esp_err_t create_ui_locked(void)
     s_anim_running = false;
     s_anim_phase = 0;
     s_current_screen = (voice_ui_screen_t)-1;
+    s_message_page_screen = (voice_ui_screen_t)-1;
     s_shown_battery = -2;
     s_shown_volume = -1;
     s_shown_wifi = -1;
@@ -1152,14 +1284,13 @@ static void apply_model_locked(const voice_ui_model_t *model)
     char raw[97];
     char clean[104];
 
-    copy_field(raw, sizeof(raw), model->status, sizeof(model->status));
-    sanitize_text(&voice_font_14, raw, clean, sizeof(clean));
-    set_text(s_status_label, clean[0] != '\0' ? clean : default_status(screen));
-    update_wifi_dot(model->wifi_connected);
-    update_battery(model->battery_soc);
-    update_volume(model->volume);
-
     if (screen != s_current_screen) {
+        destroy_message_pages_locked();
+        if (screen_is_message(screen) && !create_message_page_locked(screen)) {
+            ESP_LOGW(TAG, "message page unavailable: %s; using idle",
+                     message_screen_name(screen));
+            screen = VOICE_UI_SCREEN_IDLE;
+        }
         s_current_screen = screen;
         s_anim_phase = 0;
         lv_obj_t *active_page = page_for_screen(screen);
@@ -1193,6 +1324,13 @@ static void apply_model_locked(const voice_ui_model_t *model)
             }
         }
     }
+
+    copy_field(raw, sizeof(raw), model->status, sizeof(model->status));
+    sanitize_text(&voice_font_14, raw, clean, sizeof(clean));
+    set_text(s_status_label, clean[0] != '\0' ? clean : default_status(screen));
+    update_wifi_dot(model->wifi_connected);
+    update_battery(model->battery_soc);
+    update_volume(model->volume);
     set_animation(screen_is_animated(screen));
 
     switch (screen) {
@@ -1337,10 +1475,12 @@ esp_err_t voice_ui_init(void)
         apply_model_locked(&boot);
         s_initialized = true;
         const uint32_t heap_after = esp_get_free_heap_size();
-        ESP_LOGI(TAG, "voice UI ready: fixed glyphs %s, heap used %lu, free %lu",
+        ESP_LOGI(TAG, "voice UI ready: fixed glyphs %s, heap used %lu, free %lu min %lu largest %lu",
                  glyph_ok ? "PASS" : "FAIL",
                  (unsigned long)(heap_before > heap_after ? heap_before - heap_after : 0),
-                 (unsigned long)heap_after);
+                 (unsigned long)heap_after,
+                 (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     }
     bsp_lvgl_unlock();
     return err;
