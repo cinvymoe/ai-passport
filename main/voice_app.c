@@ -610,6 +610,10 @@ static void start_listening_now(void)
     }
     err = voice_audio_start_listen();
     if (err != ESP_OK) {
+        esp_err_t rollback = voice_xiaozhi_stop_listening();
+        if (rollback != ESP_OK) {
+            ESP_LOGW(TAG, "listen rollback failed: %s", esp_err_to_name(rollback));
+        }
         ESP_LOGE(TAG, "audio listen start failed: %s", esp_err_to_name(err));
         post_errorf("audio: listen start failed: %s", esp_err_to_name(err));
         return;

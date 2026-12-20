@@ -49,7 +49,11 @@ esp_err_t voice_audio_init(const voice_audio_config_t *cfg);
  */
 esp_err_t voice_audio_deinit(void);
 
-/* Idempotent. Starts 16 kHz mono 60 ms Opus capture and send_opus calls. */
+/*
+ * Idempotent. Stops any in-flight playback and waits (bounded) for its task to
+ * release decoder/stack resources before starting 16 kHz mono 60 ms Opus
+ * capture and send_opus calls.
+ */
 esp_err_t voice_audio_start_listen(void);
 
 /* Idempotent. Lets the in-flight frame finish, then emits LISTEN_STOPPED. */

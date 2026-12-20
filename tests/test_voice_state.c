@@ -539,6 +539,11 @@ static bool test_ok_click(void)
     CHECK(f.state == VOICE_STATE_LISTENING);
     CHECK(actions == (VOICE_ACTION_ABORT_SPEAKING |
                       VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    /* The interrupted listen starts cleanly and can still be volume-cancelled. */
+    actions = send_type(&f, VOICE_EVENT_UP_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 70);
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
 
     /* OK in ERROR retries and clears the error. */
     fixture_init(&f);
