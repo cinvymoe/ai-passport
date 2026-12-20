@@ -36,7 +36,8 @@ static const char *TAG = "voice_ui";
 #define VOICE_TXT_STATUS_ERROR      "发生错误"
 #define VOICE_TXT_WAIT              "请稍候…"
 #define VOICE_TXT_PROV_TITLE        "配网"
-#define VOICE_TXT_PROV_HINT         "手机连接热点后打开网址填写 Wi-Fi"
+#define VOICE_TXT_PROV_HINT         "手机连接热点后选择 Wi-Fi"
+#define VOICE_TXT_PROV_FAILED       "连接失败，请重新选择 Wi-Fi"
 #define VOICE_TXT_PROV_SSID         "热点名称"
 #define VOICE_TXT_PROV_PASS         "热点密码"
 #define VOICE_TXT_PROV_URL          "配网网址"
@@ -74,6 +75,7 @@ static const char *const s_fixed_texts[] = {
     VOICE_TXT_WAIT,
     VOICE_TXT_PROV_TITLE,
     VOICE_TXT_PROV_HINT,
+    VOICE_TXT_PROV_FAILED,
     VOICE_TXT_PROV_SSID,
     VOICE_TXT_PROV_PASS,
     VOICE_TXT_PROV_URL,
@@ -143,6 +145,7 @@ static lv_obj_t *s_page_error;
 static lv_obj_t *s_boot_bar;
 static lv_obj_t *s_boot_status;
 static lv_obj_t *s_boot_detail;
+static lv_obj_t *s_prov_hint;
 static lv_obj_t *s_prov_ssid;
 static lv_obj_t *s_prov_pass_caption;
 static lv_obj_t *s_prov_pass;
@@ -442,6 +445,7 @@ static void clear_ui_pointers(void)
     s_boot_bar = NULL;
     s_boot_status = NULL;
     s_boot_detail = NULL;
+    s_prov_hint = NULL;
     s_prov_ssid = NULL;
     s_prov_pass_caption = NULL;
     s_prov_pass = NULL;
@@ -672,9 +676,9 @@ static void create_provisioning_page(void)
     lv_obj_t *title = create_label(s_page_prov, &voice_font_28, UI_COLOR_TEXT, 0, 0, 200, 34,
                                    LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
     if (title != NULL) lv_label_set_text(title, VOICE_TXT_PROV_TITLE);
-    lv_obj_t *hint = create_label(s_page_prov, &voice_font_14, UI_COLOR_MUTED, 0, 34, 200, 34,
-                                  LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
-    if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_PROV_HINT);
+    s_prov_hint = create_label(s_page_prov, &voice_font_14, UI_COLOR_MUTED, 0, 34, 200, 34,
+                               LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (s_prov_hint != NULL) lv_label_set_text(s_prov_hint, VOICE_TXT_PROV_HINT);
 
     lv_obj_t *card = create_box(s_page_prov, 0, 70, 200, 138, UI_COLOR_CARD, LV_OPA_COVER, 12);
     if (card == NULL) return;
@@ -850,7 +854,8 @@ static esp_err_t create_ui_locked(void)
         s_page_boot == NULL || s_page_prov == NULL || s_page_act == NULL || s_page_idle == NULL ||
         s_page_listen == NULL || s_page_think == NULL || s_page_speak == NULL || s_page_error == NULL ||
         s_boot_bar == NULL || s_boot_status == NULL || s_boot_detail == NULL ||
-        s_prov_ssid == NULL || s_prov_pass_caption == NULL || s_prov_pass == NULL ||
+        s_prov_hint == NULL || s_prov_ssid == NULL || s_prov_pass_caption == NULL ||
+        s_prov_pass == NULL ||
         s_prov_url_caption == NULL || s_prov_url == NULL ||
         s_act_hint == NULL || s_act_code == NULL || s_act_countdown == NULL ||
         s_idle_detail == NULL || s_listen_ring == NULL || s_speak_ring == NULL ||
@@ -934,6 +939,13 @@ static void apply_model_locked(const voice_ui_model_t *model)
         set_text(s_boot_detail, clean[0] != '\0' ? clean : VOICE_TXT_WAIT);
         break;
     case VOICE_UI_SCREEN_PROVISIONING: {
+        set_text(s_prov_hint, model->wifi_connect_failed ? VOICE_TXT_PROV_FAILED
+                                                         : VOICE_TXT_PROV_HINT);
+        if (s_prov_hint != NULL) {
+            lv_obj_set_style_text_color(s_prov_hint,
+                lv_color_hex(model->wifi_connect_failed ? UI_COLOR_RED : UI_COLOR_MUTED), 0);
+        }
+
         copy_field(raw, sizeof(raw), model->ap_ssid, sizeof(model->ap_ssid));
         sanitize_text(&voice_font_16, raw, clean, sizeof(clean));
         set_text(s_prov_ssid, clean[0] != '\0' ? clean : VOICE_TXT_EMPTY_DASH);

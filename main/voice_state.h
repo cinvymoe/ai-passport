@@ -108,6 +108,7 @@ typedef struct {
     int battery_mv;
     bool wifi_connected;
     bool session_connected;
+    bool wifi_connect_failed;
     bool activation_challenge_required;
     char activation_code[VOICE_ACTIVATION_CODE_MAX];
     char activation_hint[VOICE_ACTIVATION_HINT_MAX];

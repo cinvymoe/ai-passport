@@ -8,7 +8,6 @@ U+4E86	了
 U+4F59	余
 U+5019	候
 U+518D	再
-U+5199	写
 U+51FA	出
 U+5269	剩
 U+52A8	动
@@ -21,7 +20,7 @@ U+542F	启
 U+56DE	回
 U+5728	在
 U+5740	址
-U+586B	填
+U+5931	失
 U+59CB	始
 U+5B8C	完
 U+5BC6	密
@@ -30,11 +29,12 @@ U+5F85	待
 U+601D	思
 U+6210	成
 U+624B	手
-U+6253	打
+U+62E9	择
 U+6309	按
 U+63A5	接
 U+64AD	播
 U+653E	放
+U+65B0	新
 U+672A	未
 U+673A	机
 U+675F	束
@@ -61,7 +61,9 @@ U+8BED	语
 U+8BEF	误
 U+8BF4	说
 U+8BF7	请
+U+8D25	败
 U+8FDE	连
+U+9009	选
 U+914D	配
 U+91CD	重
 U+91CF	量
@@ -69,5 +71,5 @@ U+9519	错
 U+97F3	音
 U+FF0C	，
 
-# Total required code points: 161
-# Non-ASCII code points: 66
+# Total required code points: 163
+# Non-ASCII code points: 68

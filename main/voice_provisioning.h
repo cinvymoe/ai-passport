@@ -25,6 +25,7 @@ typedef struct {
     char ap_ssid[32];
     char ap_password[32]; /* empty = open AP, otherwise WPA2-PSK */
     char ap_url[48];      /* e.g. "http://192.168.4.1" */
+    bool connect_failed;  /* show a connection-failure notice on the portal */
     voice_provisioning_save_cb_t save_cb; /* runs on HTTP server task */
     voice_provisioning_saved_cb_t saved_cb; /* runs on HTTP server task after 200 response */
     void *ctx;

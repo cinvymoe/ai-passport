@@ -70,6 +70,9 @@ static char s_ip[16];
 
 static char s_cred_ssid[VOICE_NET_SSID_MAX + 1];
 static char s_cred_pass[VOICE_NET_PASS_MAX + 1];
+static char s_pending_ssid[VOICE_NET_SSID_MAX + 1];
+static char s_pending_pass[VOICE_NET_PASS_MAX + 1];
+static bool s_pending_save;
 
 static bool s_prov_active;
 static bool s_prov_saved_pending;
@@ -80,6 +83,7 @@ static int s_attempt;
 static int64_t s_retry_at_us;
 static int64_t s_deadline_us;
 static bool s_attempt_timed_out;
+static uint32_t s_last_disconnect_reason;
 
 static size_t bounded_strlen(const char *s, size_t cap)
 {
@@ -220,6 +224,44 @@ static esp_err_t nvs_erase_credentials(void)
     return err;
 }
 
+static void forget_credentials(void)
+{
+    esp_err_t err = nvs_erase_credentials();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "erase credentials failed: %s", esp_err_to_name(err));
+    }
+    memset(s_cred_ssid, 0, sizeof(s_cred_ssid));
+    memset(s_cred_pass, 0, sizeof(s_cred_pass));
+    memset(s_pending_ssid, 0, sizeof(s_pending_ssid));
+    memset(s_pending_pass, 0, sizeof(s_pending_pass));
+    s_pending_save = false;
+    s_has_credentials = false;
+}
+
+static bool adopt_pending_credentials(void)
+{
+    if (!s_pending_save) {
+        return false;
+    }
+    size_t sl = bounded_strlen(s_pending_ssid, sizeof(s_pending_ssid));
+    size_t pl = bounded_strlen(s_pending_pass, sizeof(s_pending_pass));
+    if (sl == 0 || sl >= sizeof(s_cred_ssid) || pl >= sizeof(s_cred_pass)) {
+        return false;
+    }
+    memcpy(s_cred_ssid, s_pending_ssid, sl + 1);
+    memcpy(s_cred_pass, s_pending_pass, pl + 1);
+    s_has_credentials = true;
+    return true;
+}
+
+static void emit_disconnect_failure(const char *prefix)
+{
+    char detail[48];
+    snprintf(detail, sizeof(detail), "%s:reason=%u", prefix,
+             (unsigned)s_last_disconnect_reason);
+    emit_event(VOICE_NET_EV_DISCONNECTED, detail);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Wi-Fi event bridge (non-blocking, event loop task)                        */
 /* ------------------------------------------------------------------------- */
@@ -257,10 +299,15 @@ static void sta_attempt_failed(void)
         s_retry_at_us = 0;
         s_attempt_timed_out = false;
         set_connected(false, 0);
-        ESP_LOGW(TAG, "STA connect failed after %d attempts", s_attempt);
-        emit_event(VOICE_NET_EV_DISCONNECTED, "connect_failed");
+        ESP_LOGW(TAG, "STA connect failed after %d attempts (last reason %u)",
+                 s_attempt, (unsigned)s_last_disconnect_reason);
+        forget_credentials();
+        emit_disconnect_failure("connect_failed");
     } else {
         s_retry_at_us = esp_timer_get_time() + (int64_t)VOICE_NET_STA_RETRY_MS * 1000;
+        ESP_LOGW(TAG, "STA attempt %d/%d failed (reason %u); retrying in %d ms",
+                 s_attempt, VOICE_NET_STA_MAX_ATTEMPTS,
+                 (unsigned)s_last_disconnect_reason, VOICE_NET_STA_RETRY_MS);
     }
 }
 
@@ -269,6 +316,7 @@ static void sta_start_attempt(void)
     s_attempt++;
     s_attempt_timed_out = false;
     s_retry_at_us = 0;
+    s_last_disconnect_reason = 0;
 
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -285,12 +333,18 @@ static void sta_start_attempt(void)
     esp_err_t err;
     if (!s_wifi_started) {
         err = esp_wifi_set_mode(WIFI_MODE_STA);
-        if (err == ESP_OK) {
-            err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi mode STA failed: %s", esp_err_to_name(err));
+            sta_attempt_failed();
+            return;
         }
-        if (err == ESP_OK) {
-            err = esp_wifi_start();
+        err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi config failed: %s", esp_err_to_name(err));
+            sta_attempt_failed();
+            return;
         }
+        err = esp_wifi_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "wifi start failed: %s", esp_err_to_name(err));
             sta_attempt_failed();
@@ -313,6 +367,7 @@ static void sta_start_attempt(void)
         return;
     }
     s_deadline_us = esp_timer_get_time() + (int64_t)VOICE_NET_STA_TIMEOUT_MS * 1000;
+    ESP_LOGI(TAG, "STA attempt %d/%d started", s_attempt, VOICE_NET_STA_MAX_ATTEMPTS);
 }
 
 static void sta_begin(void)
@@ -321,6 +376,7 @@ static void sta_begin(void)
     s_retry_at_us = 0;
     s_deadline_us = 0;
     s_attempt_timed_out = false;
+    s_last_disconnect_reason = 0;
     s_sta_state = STA_CONNECTING;
     set_connected(false, 0);
     emit_event(VOICE_NET_EV_CONNECTING, "connecting");
@@ -329,6 +385,7 @@ static void sta_begin(void)
 
 static void handle_sta_disconnected(uint32_t reason)
 {
+    s_last_disconnect_reason = reason;
     if (s_sta_state == STA_CONNECTING) {
         if (s_attempt_timed_out) {
             s_attempt_timed_out = false;
@@ -338,15 +395,18 @@ static void handle_sta_disconnected(uint32_t reason)
             /* Already waiting for the next retry; ignore stale events. */
             return;
         }
-        ESP_LOGW(TAG, "STA disconnected while connecting (reason %u)", (unsigned)reason);
+        ESP_LOGW(TAG, "STA disconnected while connecting (attempt %d, reason %u)",
+                 s_attempt, (unsigned)reason);
         sta_attempt_failed();
     } else if (s_sta_state == STA_CONNECTED) {
-        ESP_LOGW(TAG, "STA disconnected (reason %u)", (unsigned)reason);
+        ESP_LOGW(TAG, "STA disconnected (reason %u); returning to provisioning",
+                 (unsigned)reason);
         s_sta_state = STA_IDLE;
         s_retry_at_us = 0;
         s_deadline_us = 0;
         set_connected(false, 0);
-        emit_event(VOICE_NET_EV_DISCONNECTED, "disconnected");
+        forget_credentials();
+        emit_disconnect_failure("disconnected");
     }
 }
 
@@ -360,8 +420,21 @@ static void handle_got_ip(uint32_t ip_addr)
     s_retry_at_us = 0;
     s_deadline_us = 0;
     s_attempt_timed_out = false;
+    s_last_disconnect_reason = 0;
     s_sta_state = STA_CONNECTED;
     set_connected(true, ip_addr);
+    if (s_pending_save) {
+        esp_err_t err = nvs_save_credentials(s_cred_ssid, s_cred_pass, NULL);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "credentials saved after STA connection");
+        } else {
+            ESP_LOGE(TAG, "save credentials after connect failed: %s",
+                     esp_err_to_name(err));
+        }
+        memset(s_pending_ssid, 0, sizeof(s_pending_ssid));
+        memset(s_pending_pass, 0, sizeof(s_pending_pass));
+        s_pending_save = false;
+    }
     if (!was_connected) {
         ESP_LOGI(TAG, "STA connected");
         emit_event(VOICE_NET_EV_CONNECTED, s_ip);
@@ -375,7 +448,25 @@ static void handle_got_ip(uint32_t ip_addr)
 static esp_err_t prov_save_cb(const char *ssid, const char *password, void *ctx)
 {
     (void)ctx;
-    return nvs_save_credentials(ssid, password, NULL);
+    if (ssid == NULL || password == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t sl = bounded_strlen(ssid, VOICE_NET_SSID_MAX + 1);
+    size_t pl = bounded_strlen(password, VOICE_NET_PASS_MAX + 1);
+    if (sl == 0 || sl > VOICE_NET_SSID_MAX || pl > VOICE_NET_PASS_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (voice_net_validate_credentials(ssid, sl, password, pl) != NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(s_pending_ssid, 0, sizeof(s_pending_ssid));
+    memset(s_pending_pass, 0, sizeof(s_pending_pass));
+    memcpy(s_pending_ssid, ssid, sl);
+    memcpy(s_pending_pass, password, pl);
+    s_pending_save = true;
+    ESP_LOGI(TAG, "credentials staged (ssid_len=%u pass_len=%u)",
+             (unsigned)sl, (unsigned)pl);
+    return ESP_OK;
 }
 
 static void prov_saved_cb(void *ctx)
@@ -405,7 +496,7 @@ static void stop_sta_for_prov(void)
     }
 }
 
-static void start_provisioning_now(void)
+static void start_provisioning_now(bool connect_failed)
 {
     if (s_prov_active) {
         return;
@@ -417,6 +508,7 @@ static void start_provisioning_now(void)
     memcpy(pcfg.ap_ssid, s_cfg.ap_ssid, sizeof(pcfg.ap_ssid));
     memcpy(pcfg.ap_password, s_cfg.ap_password, sizeof(pcfg.ap_password));
     memcpy(pcfg.ap_url, s_cfg.ap_url, sizeof(pcfg.ap_url));
+    pcfg.connect_failed = connect_failed;
     pcfg.save_cb = prov_save_cb;
     pcfg.saved_cb = prov_saved_cb;
     pcfg.ctx = NULL;
@@ -430,7 +522,7 @@ static void start_provisioning_now(void)
     s_wifi_started = true;
     s_prov_active = true;
     s_prov_saved_pending = false;
-    ESP_LOGI(TAG, "provisioning started");
+    ESP_LOGI(TAG, "provisioning started (connect_failed=%d)", connect_failed ? 1 : 0);
     emit_event(VOICE_NET_EV_PROVISIONING_STARTED, s_cfg.ap_ssid);
 }
 
@@ -445,14 +537,19 @@ static void finish_provisioning_saved(void)
     s_prov_active = false;
     s_wifi_started = false;
 
-    bool loaded = load_credentials();
-    s_has_credentials = loaded;
-    emit_event(VOICE_NET_EV_PROVISIONING_SAVED, "saved");
+    bool loaded = adopt_pending_credentials();
+    if (!loaded) {
+        loaded = load_credentials();
+        s_has_credentials = loaded;
+    }
     if (!loaded) {
         ESP_LOGE(TAG, "credentials load failed after save");
-        emit_event(VOICE_NET_EV_ERROR, "credentials_load_failed");
+        s_last_disconnect_reason = 0;
+        emit_disconnect_failure("connect_failed");
         return;
     }
+    emit_event(VOICE_NET_EV_PROVISIONING_SAVED, "saved");
+    ESP_LOGI(TAG, "provisioning saved; starting STA");
     sta_begin();
 }
 
@@ -465,13 +562,13 @@ static void handle_start(void)
         return;
     }
     if (!s_has_credentials) {
-        start_provisioning_now();
+        start_provisioning_now(false);
         return;
     }
     sta_begin();
 }
 
-static void handle_start_prov(void)
+static void handle_start_prov(bool connect_failed)
 {
     if (s_prov_active) {
         return;
@@ -481,7 +578,7 @@ static void handle_start_prov(void)
     if (s_sta_state != STA_IDLE) {
         stop_sta_for_prov();
     }
-    start_provisioning_now();
+    start_provisioning_now(connect_failed);
 }
 
 static void handle_stop_prov(void)
@@ -492,8 +589,14 @@ static void handle_stop_prov(void)
         (void)voice_provisioning_stop();
         s_prov_active = false;
         s_wifi_started = false;
-        /* A save may have completed just before the stop request. */
-        s_has_credentials = load_credentials();
+        if (s_pending_save) {
+            if (!adopt_pending_credentials()) {
+                ESP_LOGW(TAG, "pending credentials could not be adopted");
+            }
+        } else if (s_sta_state == STA_IDLE) {
+            /* A save may have completed just before the stop request. */
+            s_has_credentials = load_credentials();
+        }
         ESP_LOGI(TAG, "provisioning stopped");
     }
 }
@@ -523,6 +626,9 @@ static void handle_clear_creds(void)
     esp_err_t err = nvs_erase_credentials();
     memset(s_cred_ssid, 0, sizeof(s_cred_ssid));
     memset(s_cred_pass, 0, sizeof(s_cred_pass));
+    memset(s_pending_ssid, 0, sizeof(s_pending_ssid));
+    memset(s_pending_pass, 0, sizeof(s_pending_pass));
+    s_pending_save = false;
     s_has_credentials = false;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "clear credentials failed: %s", esp_err_to_name(err));
@@ -540,7 +646,7 @@ static void handle_msg(const net_msg_t *msg)
         handle_start();
         break;
     case NET_MSG_START_PROV:
-        handle_start_prov();
+        handle_start_prov(msg->value != 0);
         break;
     case NET_MSG_STOP_PROV:
         handle_stop_prov();
@@ -778,6 +884,11 @@ esp_err_t voice_net_start(void)
 esp_err_t voice_net_start_provisioning(void)
 {
     return send_msg(NET_MSG_START_PROV, 0);
+}
+
+esp_err_t voice_net_start_provisioning_with_notice(bool connect_failed)
+{
+    return send_msg(NET_MSG_START_PROV, connect_failed ? 1u : 0u);
 }
 
 esp_err_t voice_net_stop_provisioning(void)

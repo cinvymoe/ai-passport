@@ -11,7 +11,7 @@ extern "C" {
 typedef enum {
     VOICE_NET_EV_CONNECTING = 0,        /* STA is connecting */
     VOICE_NET_EV_CONNECTED,             /* STA got IP; detail = IP string */
-    VOICE_NET_EV_DISCONNECTED,          /* STA disconnected/failed; detail = short ASCII reason */
+    VOICE_NET_EV_DISCONNECTED,          /* STA disconnected/failed; detail = connect_failed:reason=N or disconnected:reason=N */
     VOICE_NET_EV_PROVISIONING_STARTED,  /* SoftAP + HTTP + DNS started; detail = ap_ssid */
     VOICE_NET_EV_PROVISIONING_SAVED,    /* credentials saved, AP stopping, STA will connect */
     VOICE_NET_EV_ERROR,                 /* error; detail = short ASCII reason */
@@ -41,6 +41,12 @@ esp_err_t voice_net_start(void);
 
 /* Non-blocking. Starts SoftAP + HTTP + DNS captive portal; repeated calls are safe. */
 esp_err_t voice_net_start_provisioning(void);
+
+/*
+ * Non-blocking. Like voice_net_start_provisioning(), but passes connect_failed
+ * to the portal so it can show a retry banner after a failed STA connection.
+ */
+esp_err_t voice_net_start_provisioning_with_notice(bool connect_failed);
 
 /* Non-blocking request. Stops HTTP/DNS/SoftAP and returns to pure STA mode. */
 esp_err_t voice_net_stop_provisioning(void);

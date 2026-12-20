@@ -202,17 +202,18 @@ static void net_cb(voice_net_event_t ev, const char *detail, void *ctx)
         out.data.wifi_state = APP_WIFI_PROVISIONING_SAVED;
         break;
     case VOICE_NET_EV_DISCONNECTED:
-        if (detail != NULL && strcmp(detail, "connect_failed") == 0) {
-            out.type = APP_EVENT_WIFI_STATE;
-            out.data.wifi_state = APP_WIFI_ERROR;
-        } else if (detail != NULL && strcmp(detail, "disconnected") == 0) {
-            post_errorf("wifi: disconnected");
-            return;
-        } else {
+        if (detail == NULL || strcmp(detail, "cleared") == 0) {
             return;
         }
+        out.type = APP_EVENT_WIFI_STATE;
+        out.data.wifi_state = APP_WIFI_ERROR;
         break;
     case VOICE_NET_EV_ERROR:
+        if (detail != NULL && strcmp(detail, "credentials_load_failed") == 0) {
+            out.type = APP_EVENT_WIFI_STATE;
+            out.data.wifi_state = APP_WIFI_ERROR;
+            break;
+        }
         post_errorf("net: %s", detail != NULL ? detail : "error");
         return;
     default:
@@ -360,6 +361,7 @@ static void refresh_ui(void)
     model.volume = s_snap.volume;
     model.battery_soc = s_snap.battery_soc;
     model.wifi_connected = s_snap.wifi_connected;
+    model.wifi_connect_failed = s_snap.wifi_connect_failed;
 
     if (s_snap.state == VOICE_STATE_PROVISIONING) {
         copy_text(model.ap_ssid, sizeof(model.ap_ssid), s_ap_ssid);
@@ -602,7 +604,8 @@ static void execute_actions(uint32_t actions)
             ESP_LOGE(TAG, "module release failed: %s", esp_err_to_name(release_err));
             post_errorf("app: module release failed: %s", esp_err_to_name(release_err));
         } else {
-            esp_err_t err = voice_net_start_provisioning();
+            esp_err_t err = voice_net_start_provisioning_with_notice(
+                s_snap.wifi_connect_failed);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "start provisioning failed: %s", esp_err_to_name(err));
                 post_errorf("app: start provisioning failed: %s", esp_err_to_name(err));
@@ -710,7 +713,8 @@ static void execute_actions(uint32_t actions)
                 ESP_LOGE(TAG, "module release failed: %s", esp_err_to_name(release_err));
                 post_errorf("app: module release failed: %s", esp_err_to_name(release_err));
             } else {
-                esp_err_t err = voice_net_start_provisioning();
+                esp_err_t err = voice_net_start_provisioning_with_notice(
+                    s_snap.wifi_connect_failed);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "retry provisioning failed: %s", esp_err_to_name(err));
                     post_errorf("app: retry provisioning failed: %s", esp_err_to_name(err));
@@ -823,6 +827,9 @@ static void handle_wifi_state(const app_event_t *ev)
         break;
     case APP_WIFI_ERROR:
         sev.data.wifi_state = VOICE_WIFI_ERROR;
+        s_accept_downlink = false;
+        s_listen_pending = false;
+        s_tts_stop_pending = false;
         ESP_LOGW(TAG, "wifi connect failed; entering provisioning");
         log_stage_heap("wifi error");
         break;
@@ -1033,6 +1040,22 @@ static void handle_app_error(const app_event_t *ev)
     }
 
     ESP_LOGE(TAG, "error: %s", text);
+
+    bool wifi_lost = strncmp(text, "wifi:", 5) == 0;
+    if (wifi_lost) {
+        if (s_snap.state == VOICE_STATE_PROVISIONING) {
+            return;
+        }
+        s_accept_downlink = false;
+        s_listen_pending = false;
+        s_tts_stop_pending = false;
+        voice_state_event_t wifi = {0};
+        wifi.type = VOICE_EVENT_WIFI_STATE;
+        wifi.data.wifi_state = VOICE_WIFI_ERROR;
+        dispatch_state_event(&wifi);
+        return;
+    }
+
     if (s_snap.state == VOICE_STATE_ERROR) {
         return;
     }
@@ -1041,22 +1064,10 @@ static void handle_app_error(const app_event_t *ev)
         (strncmp(text, "xiaozhi:", 8) == 0 || strncmp(text, "audio:", 6) == 0)) {
         return;
     }
-    if (s_snap.state == VOICE_STATE_PROVISIONING && strncmp(text, "wifi:", 5) == 0) {
-        return;
-    }
-
-    bool wifi_lost = strncmp(text, "wifi:", 5) == 0;
     if (s_snap.state != VOICE_STATE_ACTIVATING) {
         stop_session_for_reconnect();
     }
     s_accept_downlink = false;
-
-    if (wifi_lost) {
-        voice_state_event_t wifi = {0};
-        wifi.type = VOICE_EVENT_WIFI_STATE;
-        wifi.data.wifi_state = VOICE_WIFI_CONNECTING;
-        dispatch_state_event(&wifi);
-    }
 
     voice_state_event_t sev = {0};
     sev.type = VOICE_EVENT_ERROR;

@@ -82,6 +82,7 @@ void voice_state_handle(voice_state_t *state,
     switch (ev->type) {
     case VOICE_EVENT_BOOT_DONE:
         snap->session_connected = false;
+        snap->wifi_connect_failed = false;
         snap->wifi_connected = ev->data.boot_done.has_wifi_credentials &&
                                ev->data.boot_done.wifi_connected;
         clear_activation(snap);
@@ -102,11 +103,13 @@ void voice_state_handle(voice_state_t *state,
         switch (ev->data.wifi_state) {
         case VOICE_WIFI_CONNECTING:
             snap->wifi_connected = false;
+            snap->wifi_connect_failed = false;
             add_action(actions, VOICE_ACTION_UPDATE_UI);
             break;
 
         case VOICE_WIFI_CONNECTED:
             snap->wifi_connected = true;
+            snap->wifi_connect_failed = false;
             if (*state == VOICE_STATE_ACTIVATING ||
                 *state == VOICE_STATE_PROVISIONING ||
                 *state == VOICE_STATE_IDLE ||
@@ -133,6 +136,7 @@ void voice_state_handle(voice_state_t *state,
         case VOICE_WIFI_PROVISIONING_SAVED:
             snap->wifi_connected = false;
             snap->session_connected = false;
+            snap->wifi_connect_failed = false;
             clear_activation(snap);
             clear_error(snap);
             set_state(state, snap, VOICE_STATE_CONNECTING);
@@ -142,6 +146,20 @@ void voice_state_handle(voice_state_t *state,
             break;
 
         case VOICE_WIFI_ERROR:
+            snap->wifi_connect_failed = true;
+            {
+                bool had_session = snap->session_connected ||
+                                   *state == VOICE_STATE_CONNECTING ||
+                                   *state == VOICE_STATE_ACTIVATING ||
+                                   *state == VOICE_STATE_IDLE ||
+                                   *state == VOICE_STATE_LISTENING ||
+                                   *state == VOICE_STATE_THINKING ||
+                                   *state == VOICE_STATE_SPEAKING ||
+                                   *state == VOICE_STATE_ERROR;
+                if (had_session) {
+                    add_action(actions, VOICE_ACTION_STOP_CHAT);
+                }
+            }
             snap->wifi_connected = false;
             snap->session_connected = false;
             clear_activation(snap);
@@ -312,6 +330,7 @@ void voice_state_handle(voice_state_t *state,
                            *state == VOICE_STATE_ERROR;
         snap->session_connected = false;
         snap->wifi_connected = false;
+        snap->wifi_connect_failed = false;
         clear_activation(snap);
         clear_error(snap);
         set_state(state, snap, VOICE_STATE_PROVISIONING);

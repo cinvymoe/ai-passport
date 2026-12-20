@@ -205,6 +205,7 @@ static bool test_boot_with_credentials(void)
     CHECK(f.state == VOICE_STATE_CONNECTING);
     CHECK(actions == (VOICE_ACTION_REQUEST_XIAOZHI_INFO | VOICE_ACTION_UPDATE_UI));
     CHECK(f.snap.wifi_connected);
+    CHECK(!f.snap.wifi_connect_failed);
 
     /* No credentials wins even if the stale wifi flag was set. */
     fixture_init(&f);
@@ -225,6 +226,7 @@ static bool test_wifi_transitions(void)
     CHECK(f.state == VOICE_STATE_CONNECTING);
     CHECK(actions == (VOICE_ACTION_REQUEST_XIAOZHI_INFO | VOICE_ACTION_UPDATE_UI));
     CHECK(f.snap.wifi_connected);
+    CHECK(!f.snap.wifi_connect_failed);
 
     /* A second CONNECTED while already connecting is not a state change. */
     actions = wifi(&f, VOICE_WIFI_CONNECTED);
@@ -233,30 +235,49 @@ static bool test_wifi_transitions(void)
 
     actions = wifi(&f, VOICE_WIFI_ERROR);
     CHECK(f.state == VOICE_STATE_PROVISIONING);
-    CHECK(actions == (VOICE_ACTION_START_PROVISIONING | VOICE_ACTION_UPDATE_UI));
+    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_START_PROVISIONING |
+                      VOICE_ACTION_UPDATE_UI));
     CHECK(!f.snap.wifi_connected);
+    CHECK(f.snap.wifi_connect_failed);
 
     actions = wifi(&f, VOICE_WIFI_PROVISIONING);
     CHECK(f.state == VOICE_STATE_PROVISIONING);
     CHECK(actions == VOICE_ACTION_UPDATE_UI);
     CHECK(!f.snap.wifi_connected);
+    CHECK(f.snap.wifi_connect_failed);
 
     actions = wifi(&f, VOICE_WIFI_PROVISIONING_SAVED);
     CHECK(f.state == VOICE_STATE_CONNECTING);
     CHECK(actions == (VOICE_ACTION_STOP_PROVISIONING |
                       VOICE_ACTION_CONNECT_WIFI | VOICE_ACTION_UPDATE_UI));
     CHECK(!f.snap.wifi_connected);
+    CHECK(!f.snap.wifi_connect_failed);
 
     /* Connecting update only refreshes UI. */
     actions = wifi(&f, VOICE_WIFI_CONNECTING);
     CHECK(f.state == VOICE_STATE_CONNECTING);
     CHECK(actions == VOICE_ACTION_UPDATE_UI);
+    CHECK(!f.snap.wifi_connect_failed);
 
     /* Wi-Fi CONNECTED during an active session must not restart info/chat. */
     CHECK(reach_idle(&f));
     actions = wifi(&f, VOICE_WIFI_CONNECTED);
     CHECK(f.state == VOICE_STATE_IDLE);
     CHECK(actions == VOICE_ACTION_UPDATE_UI);
+
+    /* A failed connection during a session tears it down and shows the notice. */
+    actions = wifi(&f, VOICE_WIFI_ERROR);
+    CHECK(f.state == VOICE_STATE_PROVISIONING);
+    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_START_PROVISIONING |
+                      VOICE_ACTION_UPDATE_UI));
+    CHECK(f.snap.wifi_connect_failed);
+    CHECK(!f.snap.session_connected);
+
+    /* Connecting from provisioning clears the failure notice. */
+    actions = wifi(&f, VOICE_WIFI_CONNECTED);
+    CHECK(f.state == VOICE_STATE_PROVISIONING);
+    CHECK(actions == VOICE_ACTION_UPDATE_UI);
+    CHECK(!f.snap.wifi_connect_failed);
     return true;
 }
 

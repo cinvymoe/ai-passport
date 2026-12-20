@@ -26,6 +26,7 @@ typedef struct {
     uint8_t volume;                  /* 0..100 */
     int battery_soc;                 /* -1 unknown: no number is drawn */
     bool wifi_connected;
+    bool wifi_connect_failed;        /* provisioning hint shows connection failure */
     char status[64];                 /* short UTF-8 status line */
     char detail[96];                 /* hint/error text; fixed charset or ASCII */
     char activation_code[32];        /* ASCII activation code */

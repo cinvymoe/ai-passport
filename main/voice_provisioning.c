@@ -1,6 +1,7 @@
 #include "voice_provisioning.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -9,6 +10,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
@@ -29,15 +31,38 @@ static const char *TAG = "voice_prov";
 #define VOICE_PROV_DNS_TTL 300
 #define VOICE_PROV_DNS_POLL_US (200 * 1000)
 #define VOICE_PROV_DNS_STACK 3072
+#define VOICE_PROV_SCAN_MAX_AP 12
+#define VOICE_PROV_SCAN_STACK 4096
+#define VOICE_PROV_SCAN_PRIO 3
+#define VOICE_PROV_SCAN_WAIT_MS 3500
+#define VOICE_PROV_SCAN_CALL_WAIT_MS 1000
+#define VOICE_PROV_SCAN_FRESH_US (30 * 1000 * 1000)
+#define VOICE_PROV_SCAN_FAIL_CACHE_US (5 * 1000 * 1000)
+#define VOICE_PROV_SCAN_STOP_WAIT_MS 5000
 
 typedef struct {
     char ap_ssid[32];
     char ap_password[32];
     char ap_url[48];
+    bool connect_failed;
     voice_provisioning_save_cb_t save_cb;
     voice_provisioning_saved_cb_t saved_cb;
     void *ctx;
 } prov_config_copy_t;
+
+typedef struct {
+    char ssid[VOICE_NET_SSID_MAX + 1];
+    uint8_t len;
+    int8_t rssi;
+} prov_scan_ap_t;
+
+typedef struct {
+    bool scanned;
+    bool valid;
+    uint8_t count;
+    int64_t at_us;
+    prov_scan_ap_t aps[VOICE_PROV_SCAN_MAX_AP];
+} prov_scan_cache_t;
 
 static prov_config_copy_t s_cfg;
 static char s_redirect_url[64];
@@ -47,6 +72,17 @@ static bool s_save_pending;
 static bool s_wifi_started;
 static esp_netif_t *s_ap_netif;
 static httpd_handle_t s_httpd;
+
+static prov_scan_cache_t s_scan_cache;
+static SemaphoreHandle_t s_scan_lock;
+static SemaphoreHandle_t s_scan_call;
+static SemaphoreHandle_t s_scan_req;
+static SemaphoreHandle_t s_scan_done;
+static SemaphoreHandle_t s_scan_exited;
+static TaskHandle_t s_scan_task;
+static volatile bool s_scan_stop;
+
+static bool scan_ensure_fresh(bool force, prov_scan_cache_t *out);
 
 typedef struct {
     volatile bool running;
@@ -87,9 +123,84 @@ static esp_err_t send_redirect(httpd_req_t *req)
                            HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t send_page_chunk(httpd_req_t *req, const char *chunk)
+{
+    return httpd_resp_send_chunk(req, chunk, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t index_handler(httpd_req_t *req)
 {
-    return send_html(req, "200 OK", VOICE_WEB_PAGE_INDEX_HTML);
+    prov_scan_cache_t cache;
+    (void)scan_ensure_fresh(false, &cache);
+
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    esp_err_t err = send_page_chunk(req, VOICE_WEB_PAGE_INDEX_HEAD);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    if (s_cfg.connect_failed) {
+        err = send_page_chunk(req, VOICE_WEB_PAGE_FAIL_BANNER);
+        if (err != ESP_OK) {
+            goto fail;
+        }
+    }
+    err = send_page_chunk(req, VOICE_WEB_PAGE_INDEX_FORM);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+
+    if (cache.valid && cache.count > 0) {
+        err = send_page_chunk(req, VOICE_WEB_PAGE_SCAN_PLACEHOLDER_OPTION);
+        if (err != ESP_OK) {
+            goto fail;
+        }
+        for (uint8_t i = 0; i < cache.count; i++) {
+            char escaped[200];
+            if (!voice_net_html_escape(cache.aps[i].ssid, cache.aps[i].len,
+                                       escaped, sizeof(escaped))) {
+                continue;
+            }
+            char option[512];
+            int n = snprintf(option, sizeof(option),
+                             "<option value=\"%s\">%s (%d dBm)</option>",
+                             escaped, escaped, (int)cache.aps[i].rssi);
+            if (n < 0 || (size_t)n >= sizeof(option)) {
+                continue;
+            }
+            err = send_page_chunk(req, option);
+            if (err != ESP_OK) {
+                goto fail;
+            }
+        }
+        err = send_page_chunk(req, VOICE_WEB_PAGE_SCAN_MANUAL_OPTION);
+        if (err != ESP_OK) {
+            goto fail;
+        }
+    } else {
+        err = send_page_chunk(req, VOICE_WEB_PAGE_SCAN_EMPTY_OPTION);
+        if (err != ESP_OK) {
+            goto fail;
+        }
+    }
+
+    err = send_page_chunk(req, VOICE_WEB_PAGE_INDEX_SUFFIX);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+
+fail:
+    (void)httpd_resp_send_chunk(req, NULL, 0);
+    return err;
+}
+
+static esp_err_t scan_handler(httpd_req_t *req)
+{
+    prov_scan_cache_t cache;
+    (void)scan_ensure_fresh(true, &cache);
+    return send_redirect(req);
 }
 
 static esp_err_t probe_handler(httpd_req_t *req)
@@ -178,6 +289,7 @@ static esp_err_t save_handler(httpd_req_t *req)
 
 static const httpd_uri_t s_http_handlers[] = {
     { .uri = "/", .method = HTTP_GET, .handler = index_handler },
+    { .uri = "/scan", .method = HTTP_GET, .handler = scan_handler },
     { .uri = "/save", .method = HTTP_POST, .handler = save_handler },
     { .uri = "/generate_204", .method = HTTP_GET, .handler = probe_handler },
     { .uri = "/gen_204", .method = HTTP_GET, .handler = probe_handler },
@@ -455,6 +567,270 @@ static esp_err_t dns_start(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Wi-Fi scan worker                                                         */
+/* ------------------------------------------------------------------------- */
+
+static void scan_publish(bool valid, const prov_scan_ap_t *aps, uint8_t count)
+{
+    if (s_scan_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+    s_scan_cache.scanned = true;
+    s_scan_cache.valid = valid;
+    s_scan_cache.count = count;
+    s_scan_cache.at_us = esp_timer_get_time();
+    if (count > 0 && aps != NULL) {
+        memcpy(s_scan_cache.aps, aps, (size_t)count * sizeof(aps[0]));
+    }
+    xSemaphoreGive(s_scan_lock);
+}
+
+static void scan_run_once(void)
+{
+    wifi_scan_config_t scan_cfg;
+    memset(&scan_cfg, 0, sizeof(scan_cfg));
+    scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    scan_cfg.show_hidden = false;
+    scan_cfg.scan_time.active.min = 60;
+    scan_cfg.scan_time.active.max = 120;
+
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan start failed: %s", esp_err_to_name(err));
+        (void)esp_wifi_clear_ap_list();
+        scan_publish(false, NULL, 0);
+        return;
+    }
+
+    uint16_t total = 0;
+    err = esp_wifi_scan_get_ap_num(&total);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan count failed: %s", esp_err_to_name(err));
+        (void)esp_wifi_clear_ap_list();
+        scan_publish(false, NULL, 0);
+        return;
+    }
+    if (total == 0) {
+        (void)esp_wifi_clear_ap_list();
+        scan_publish(true, NULL, 0);
+        ESP_LOGI(TAG, "wifi scan done: 0 AP(s) cached");
+        return;
+    }
+
+    uint16_t fetch = total > VOICE_PROV_SCAN_MAX_AP ? VOICE_PROV_SCAN_MAX_AP : total;
+    wifi_ap_record_t *records = calloc(fetch, sizeof(*records));
+    if (records == NULL) {
+        ESP_LOGW(TAG, "wifi scan records alloc failed");
+        (void)esp_wifi_clear_ap_list();
+        scan_publish(false, NULL, 0);
+        return;
+    }
+
+    uint16_t num = fetch;
+    err = esp_wifi_scan_get_ap_records(&num, records);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan records failed: %s", esp_err_to_name(err));
+        free(records);
+        (void)esp_wifi_clear_ap_list();
+        scan_publish(false, NULL, 0);
+        return;
+    }
+
+    prov_scan_ap_t aps[VOICE_PROV_SCAN_MAX_AP];
+    memset(aps, 0, sizeof(aps));
+    uint8_t count = 0;
+    for (uint16_t i = 0; i < num && count < VOICE_PROV_SCAN_MAX_AP; i++) {
+        size_t len = bounded_strlen((const char *)records[i].ssid,
+                                    sizeof(records[i].ssid));
+        if (len == 0 || len > VOICE_NET_SSID_MAX) {
+            continue;
+        }
+        const char *ssid = (const char *)records[i].ssid;
+        if (voice_net_validate_credentials(ssid, len, "", 0) != NULL) {
+            continue;
+        }
+        bool duplicate = false;
+        for (uint8_t j = 0; j < count; j++) {
+            if (aps[j].len == len && memcmp(aps[j].ssid, ssid, len) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        memcpy(aps[count].ssid, ssid, len);
+        aps[count].ssid[len] = '\0';
+        aps[count].len = (uint8_t)len;
+        aps[count].rssi = records[i].rssi;
+        count++;
+    }
+    free(records);
+
+    for (uint8_t i = 1; i < count; i++) {
+        prov_scan_ap_t key = aps[i];
+        int j = (int)i - 1;
+        while (j >= 0 && aps[j].rssi < key.rssi) {
+            aps[j + 1] = aps[j];
+            j--;
+        }
+        aps[j + 1] = key;
+    }
+
+    scan_publish(true, aps, count);
+    ESP_LOGI(TAG, "wifi scan done: %u AP(s) cached", (unsigned)count);
+}
+
+static void scan_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        if (xSemaphoreTake(s_scan_req, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (s_scan_stop) {
+            break;
+        }
+        scan_run_once();
+        if (s_scan_done != NULL) {
+            xSemaphoreGive(s_scan_done);
+        }
+    }
+    if (s_scan_lock != NULL) {
+        xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+        s_scan_task = NULL;
+        xSemaphoreGive(s_scan_lock);
+    } else {
+        s_scan_task = NULL;
+    }
+    if (s_scan_exited != NULL) {
+        xSemaphoreGive(s_scan_exited);
+    }
+    vTaskDelete(NULL);
+}
+
+static void scan_free_sync(void)
+{
+    if (s_scan_lock != NULL) {
+        vSemaphoreDelete(s_scan_lock);
+        s_scan_lock = NULL;
+    }
+    if (s_scan_call != NULL) {
+        vSemaphoreDelete(s_scan_call);
+        s_scan_call = NULL;
+    }
+    if (s_scan_req != NULL) {
+        vSemaphoreDelete(s_scan_req);
+        s_scan_req = NULL;
+    }
+    if (s_scan_done != NULL) {
+        vSemaphoreDelete(s_scan_done);
+        s_scan_done = NULL;
+    }
+    if (s_scan_exited != NULL) {
+        vSemaphoreDelete(s_scan_exited);
+        s_scan_exited = NULL;
+    }
+}
+
+static esp_err_t scan_start(void)
+{
+    if (s_scan_task != NULL || s_scan_lock != NULL || s_scan_call != NULL ||
+        s_scan_req != NULL || s_scan_done != NULL || s_scan_exited != NULL) {
+        ESP_LOGW(TAG, "scan worker unavailable; manual SSID input only");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_scan_lock = xSemaphoreCreateMutex();
+    s_scan_call = xSemaphoreCreateMutex();
+    s_scan_req = xSemaphoreCreateBinary();
+    s_scan_done = xSemaphoreCreateBinary();
+    s_scan_exited = xSemaphoreCreateBinary();
+    if (s_scan_lock == NULL || s_scan_call == NULL || s_scan_req == NULL ||
+        s_scan_done == NULL || s_scan_exited == NULL) {
+        ESP_LOGW(TAG, "scan sync alloc failed; manual SSID input only");
+        scan_free_sync();
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_scan_stop = false;
+    memset(&s_scan_cache, 0, sizeof(s_scan_cache));
+    if (xTaskCreate(scan_task, "voice_scan", VOICE_PROV_SCAN_STACK, NULL,
+                    VOICE_PROV_SCAN_PRIO, &s_scan_task) != pdPASS) {
+        s_scan_task = NULL;
+        scan_free_sync();
+        ESP_LOGW(TAG, "scan task create failed; manual SSID input only");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+static void scan_stop(void)
+{
+    if (s_scan_task != NULL) {
+        s_scan_stop = true;
+        if (s_scan_req != NULL) {
+            (void)xSemaphoreGive(s_scan_req);
+        }
+        if (s_scan_exited == NULL ||
+            xSemaphoreTake(s_scan_exited,
+                           pdMS_TO_TICKS(VOICE_PROV_SCAN_STOP_WAIT_MS)) != pdTRUE) {
+            ESP_LOGE(TAG, "scan task did not stop; keeping sync objects");
+            return;
+        }
+        s_scan_task = NULL;
+    }
+    scan_free_sync();
+    s_scan_stop = false;
+}
+
+static bool scan_ensure_fresh(bool force, prov_scan_cache_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (s_scan_lock == NULL || s_scan_call == NULL || s_scan_req == NULL ||
+        s_scan_done == NULL || s_scan_task == NULL) {
+        return false;
+    }
+
+    int64_t now = esp_timer_get_time();
+    bool need_scan = force;
+    if (!need_scan) {
+        xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+        int64_t age = now - s_scan_cache.at_us;
+        bool fresh = s_scan_cache.scanned && s_scan_cache.valid &&
+                     age >= 0 && age < VOICE_PROV_SCAN_FRESH_US;
+        bool failed_recent = s_scan_cache.scanned && !s_scan_cache.valid &&
+                             age >= 0 && age < VOICE_PROV_SCAN_FAIL_CACHE_US;
+        xSemaphoreGive(s_scan_lock);
+        need_scan = !(fresh || failed_recent);
+    }
+
+    if (need_scan) {
+        if (xSemaphoreTake(s_scan_call,
+                           pdMS_TO_TICKS(VOICE_PROV_SCAN_CALL_WAIT_MS)) == pdTRUE) {
+            (void)xSemaphoreTake(s_scan_done, 0);
+            (void)xSemaphoreGive(s_scan_req);
+            if (xSemaphoreTake(s_scan_done,
+                               pdMS_TO_TICKS(VOICE_PROV_SCAN_WAIT_MS)) != pdTRUE) {
+                ESP_LOGW(TAG, "wifi scan wait timeout; using cached results");
+            }
+            xSemaphoreGive(s_scan_call);
+        } else {
+            ESP_LOGW(TAG, "wifi scan busy; using cached results");
+        }
+    }
+
+    xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+    *out = s_scan_cache;
+    xSemaphoreGive(s_scan_lock);
+    return out->valid;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Start / stop                                                              */
 /* ------------------------------------------------------------------------- */
 
@@ -468,6 +844,7 @@ static void provisioning_cleanup(void)
         s_httpd = NULL;
     }
     dns_stop();
+    scan_stop();
     if (s_wifi_started) {
         esp_err_t stop_err = esp_wifi_stop();
         if (stop_err != ESP_OK) {
@@ -511,6 +888,7 @@ static esp_err_t copy_config(const voice_provisioning_config_t *cfg)
     memcpy(s_cfg.ap_ssid, cfg->ap_ssid, ssid_len);
     memcpy(s_cfg.ap_password, cfg->ap_password, pass_len);
     memcpy(s_cfg.ap_url, cfg->ap_url, url_len);
+    s_cfg.connect_failed = cfg->connect_failed;
     s_cfg.save_cb = cfg->save_cb;
     s_cfg.saved_cb = cfg->saved_cb;
     s_cfg.ctx = cfg->ctx;
@@ -621,6 +999,12 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
     }
     s_wifi_started = true;
 
+    esp_err_t scan_err = scan_start();
+    if (scan_err != ESP_OK) {
+        ESP_LOGW(TAG, "scan worker unavailable (%s); manual SSID input only",
+                 esp_err_to_name(scan_err));
+    }
+
     step = "start DNS server";
     err = dns_start();
     if (err != ESP_OK) {
@@ -629,7 +1013,7 @@ esp_err_t voice_provisioning_start(const voice_provisioning_config_t *cfg)
 
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
     http_cfg.server_port = 80;
-    http_cfg.stack_size = 4096;
+    http_cfg.stack_size = 6144;
     http_cfg.max_uri_handlers = 16;
     http_cfg.max_open_sockets = 4;
     http_cfg.lru_purge_enable = true;
