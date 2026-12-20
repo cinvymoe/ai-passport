@@ -11,7 +11,8 @@
 static const char *TAG = "voice_input";
 
 #define VOICE_INPUT_QUEUE_DEPTH 8
-#define VOICE_INPUT_TASK_STACK 3072
+/* Event forwarding peak measured ~0.5 KB used on device. */
+#define VOICE_INPUT_TASK_STACK 2048
 #define VOICE_INPUT_TASK_PRIO 4
 
 static QueueHandle_t s_queue;

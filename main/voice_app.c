@@ -9,6 +9,7 @@
 #include "app_events.h"
 #include "bsp_display.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
@@ -26,7 +27,7 @@
 #include "voice_xiaozhi.h"
 
 #define VOICE_APP_QUEUE_DEPTH 8u
-#define VOICE_APP_TASK_STACK 8192u
+#define VOICE_APP_TASK_STACK 6144u
 #define VOICE_APP_TASK_PRIORITY 5
 #define VOICE_APP_RECEIVE_TIMEOUT_MS 200
 #define VOICE_APP_STATS_PERIOD_MS 30000
@@ -438,16 +439,20 @@ static void log_task_hwm(const char *name)
 
 static void log_stage_heap(const char *stage)
 {
-    ESP_LOGI(TAG, "heap after %s: free=%lu min=%lu", stage,
+    ESP_LOGI(TAG, "heap after %s: free=%lu min=%lu largest=%lu", stage,
              (unsigned long)esp_get_free_heap_size(),
-             (unsigned long)esp_get_minimum_free_heap_size());
+             (unsigned long)esp_get_minimum_free_heap_size(),
+             (unsigned long)heap_caps_get_largest_free_block(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 static void log_diagnostics(void)
 {
-    ESP_LOGI(TAG, "heap free=%lu min=%lu",
+    ESP_LOGI(TAG, "heap free=%lu min=%lu largest=%lu",
              (unsigned long)esp_get_free_heap_size(),
-             (unsigned long)esp_get_minimum_free_heap_size());
+             (unsigned long)esp_get_minimum_free_heap_size(),
+             (unsigned long)heap_caps_get_largest_free_block(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     voice_audio_stats_t st = {0};
     voice_audio_get_stats(&st);
@@ -586,6 +591,7 @@ static void start_listening_now(void)
         return;
     }
     ESP_LOGI(TAG, "listen start");
+    log_stage_heap("listen start");
 }
 
 static void stop_session_for_reconnect(void)
@@ -716,6 +722,7 @@ static void execute_actions(uint32_t actions)
             }
         }
         ESP_LOGI(TAG, "listen stop");
+        log_stage_heap("listen stop");
     }
 
     if (actions & VOICE_ACTION_ABORT_SPEAKING) {
@@ -1035,6 +1042,7 @@ static void handle_tts_state(const app_event_t *ev)
             (void)voice_audio_stop_listen();
         }
         ESP_LOGI(TAG, "tts start");
+        log_stage_heap("tts start");
         dispatch_tts(VOICE_TTS_SPEECH_STARTED);
         break;
 
@@ -1070,6 +1078,7 @@ static void handle_playback_done(void)
         s_tts_stop_pending = false;
         ESP_LOGI(TAG, "tts stop");
     }
+    log_stage_heap("playback done");
     voice_state_event_t sev = {0};
     sev.type = VOICE_EVENT_AUDIO_PLAYBACK_DONE;
     dispatch_state_event(&sev);

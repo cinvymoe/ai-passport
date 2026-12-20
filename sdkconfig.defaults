@@ -53,6 +53,9 @@ CONFIG_LWIP_TCP_WND_DEFAULT=2920
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2920
 CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=8192
 CONFIG_MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH=y
+# Allocate WebSocket RX/TX buffers only while a frame is being sent/received;
+# saves ~2 KB steady-state heap while the chat session is idle.
+CONFIG_ESP_WS_CLIENT_ENABLE_DYNAMIC_BUFFER=y
 
 # --- Bluetooth LE / NimBLE ---
 # The voice robot provisions over SoftAP HTTP and does not use BLE. Disabling

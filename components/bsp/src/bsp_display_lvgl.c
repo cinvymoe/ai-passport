@@ -10,7 +10,7 @@
 
 static const char *TAG = "bsp_lvgl";
 
-#define BSP_LVGL_DRAW_BUFFER_LINES 10
+#define BSP_LVGL_DRAW_BUFFER_LINES 6
 
 static lv_display_t *s_disp;
 static bool s_port_initialized;
