@@ -43,10 +43,11 @@ static const char *TAG = "voice_msg";
 #define VOICE_MESSAGE_HTTP_BODY_MAX 65536u
 #define VOICE_MESSAGE_TOKEN_MAX 160u
 #define VOICE_MESSAGE_BOUNDARY "----AIPassportMsgBoundary"
-#define VOICE_MESSAGE_PLAY_INPUT_CAP 4096u
+#define VOICE_MESSAGE_PLAY_INPUT_CAP 2048u
 #define VOICE_MESSAGE_PLAY_PCM_CAP 4608u
 #define VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES 2304u
 #define VOICE_MESSAGE_PLAY_CHUNK_SAMPLES 960u
+#define VOICE_MESSAGE_MP3_WARMUP_PCM_SAMPLES 1152u
 
 enum {
     MSG_CMD_START_RECORD = 1u << 0,
@@ -84,6 +85,7 @@ static char s_error[96];
 static bool s_wifi_connected;
 static bool s_idle;
 static bool s_replay_latest;
+static voice_message_play_retry_t s_play_retry;
 static int64_t s_next_poll_ms;
 static int64_t s_next_bind_poll_ms;
 static int64_t s_next_bind_code_ms;
@@ -609,6 +611,8 @@ static void do_poll_messages(void)
         unread = 0;
     }
     if (voice_message_queue_apply_unread(&s_queue, s_poll_items, count, unread)) {
+        voice_message_play_retry_reset(&s_play_retry);
+        s_next_play_retry_ms = 0;
         ESP_LOGI(TAG, "unread updated: %ld (queued %u)",
                  (long)voice_message_queue_unread(&s_queue), (unsigned)s_queue.count);
         notify_update();
@@ -655,12 +659,105 @@ static bool send_pcm_chunks(const int16_t *pcm, size_t count)
     return true;
 }
 
+/* Four silent MPEG2 Layer III frames (48 kbps, 24 kHz, mono, 144 bytes each)
+ * used to force the decoder's lazy PVMP3 initialisation before HTTP and stream
+ * buffers consume the largest free heap block. */
+static const uint8_t s_mp3_warmup_frames[576] = {
+    0xff, 0xf3, 0x64, 0xc4, 0x00, 0x00, 0x00, 0x03, 0x48, 0x00, 0x00, 0x00,
+    0x00, 0x4c, 0x41, 0x4d, 0x45, 0x55, 0x55, 0x55, 0x4c, 0x41, 0x4d, 0x45,
+    0x33, 0x2e, 0x31, 0x30, 0x30, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0xff, 0xf3, 0x64, 0xc4, 0x7c, 0x00, 0x00, 0x03, 0x48, 0x00, 0x00, 0x00,
+    0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x4c, 0x41, 0x4d, 0x45,
+    0x33, 0x2e, 0x31, 0x30, 0x30, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0xff, 0xf3, 0x64, 0xc4, 0x7c, 0x00, 0x00, 0x03, 0x48, 0x00, 0x00, 0x00,
+    0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x4c, 0x41, 0x4d, 0x45,
+    0x33, 0x2e, 0x31, 0x30, 0x30, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0xff, 0xf3, 0x64, 0xc4, 0x7c, 0x00, 0x00, 0x03, 0x48, 0x00, 0x00, 0x00,
+    0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x4c, 0x41, 0x4d, 0x45,
+    0x33, 0x2e, 0x31, 0x30, 0x30, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+};
+
+static bool warm_up_mp3_decoder(void *dec)
+{
+    int16_t pcm[VOICE_MESSAGE_MP3_WARMUP_PCM_SAMPLES];
+    size_t offset = 0;
+    while (offset + 4u <= sizeof(s_mp3_warmup_frames)) {
+        voice_message_mp3_frame_t frame;
+        const int idx = voice_message_mp3_find_frame(s_mp3_warmup_frames,
+                                                      sizeof(s_mp3_warmup_frames),
+                                                      offset, &frame);
+        if (idx < 0) {
+            break;
+        }
+        offset = (size_t)idx;
+        if (offset + frame.frame_bytes > sizeof(s_mp3_warmup_frames)) {
+            break;
+        }
+        esp_audio_dec_in_raw_t raw;
+        memset(&raw, 0, sizeof(raw));
+        raw.buffer = (uint8_t *)(uintptr_t)(s_mp3_warmup_frames + offset);
+        raw.len = frame.frame_bytes;
+        esp_audio_dec_out_frame_t out;
+        memset(&out, 0, sizeof(out));
+        out.buffer = (uint8_t *)(void *)pcm;
+        out.len = (uint32_t)sizeof(pcm);
+        esp_audio_dec_info_t info;
+        memset(&info, 0, sizeof(info));
+        const esp_audio_err_t err = esp_mp3_dec_decode(dec, &raw, &out, &info);
+        if (err == ESP_AUDIO_ERR_OK && out.decoded_size > 0u) {
+            (void)esp_mp3_dec_reset(dec);
+            return true;
+        }
+        if (err == ESP_AUDIO_ERR_MEM_LACK) {
+            break;
+        }
+        offset += frame.frame_bytes;
+    }
+    return false;
+}
+
 /* Returns 1 when PCM was queued, 0 when the frame could not be decoded, and
  * -1 when playback itself failed and the whole stream must stop. */
 static int decode_and_play_frame(void *dec, const uint8_t *frame_data,
                                  const voice_message_mp3_frame_t *frame,
                                  uint8_t **pcm_out_ptr, size_t *pcm_cap_ptr,
-                                 int16_t *mono, int16_t *resampled,
+                                 int16_t **resampled_ptr,
                                  uint32_t playback_rate, bool *any_pcm)
 {
     esp_audio_dec_in_raw_t raw;
@@ -697,14 +794,13 @@ static int decode_and_play_frame(void *dec, const uint8_t *frame_data,
     const uint8_t bits = info.bits_per_sample != 0 ? info.bits_per_sample : 16u;
     if (bits != 16u) return 0;
 
-    const int16_t *src = (const int16_t *)(const void *)(*pcm_out_ptr);
+    int16_t *samples = (int16_t *)(void *)(*pcm_out_ptr);
     size_t sample_count = out.decoded_size / 2u;
     size_t mono_count = 0;
     if (channels == 1u) {
         if (sample_count > VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES) {
             sample_count = VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES;
         }
-        memcpy(mono, src, sample_count * sizeof(int16_t));
         mono_count = sample_count;
     } else {
         size_t frames = sample_count / 2u;
@@ -712,19 +808,27 @@ static int decode_and_play_frame(void *dec, const uint8_t *frame_data,
             frames = VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES;
         }
         for (size_t i = 0; i < frames; i++) {
-            const int32_t mixed = ((int32_t)src[i * 2u] + (int32_t)src[i * 2u + 1u]) / 2;
-            mono[i] = (int16_t)mixed;
+            const int32_t mixed = ((int32_t)samples[i * 2u] + (int32_t)samples[i * 2u + 1u]) / 2;
+            samples[i] = (int16_t)mixed;
         }
         mono_count = frames;
     }
     if (mono_count == 0u) return 0;
 
-    const int16_t *pcm = mono;
+    const int16_t *pcm = samples;
     size_t pcm_count = mono_count;
     if (sample_rate != playback_rate && sample_rate != 0u) {
-        pcm_count = voice_message_resample_mono16(mono, mono_count, sample_rate, playback_rate,
-                                                  resampled, VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES);
-        pcm = resampled;
+        if (*resampled_ptr == NULL) {
+            *resampled_ptr =
+                (int16_t *)malloc(VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES * sizeof(int16_t));
+            if (*resampled_ptr == NULL) {
+                return -1;
+            }
+        }
+        pcm_count = voice_message_resample_mono16(pcm, mono_count, sample_rate, playback_rate,
+                                                  *resampled_ptr,
+                                                  VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES);
+        pcm = *resampled_ptr;
     }
     if (pcm_count > 0u) {
         if (!send_pcm_chunks(pcm, pcm_count)) return -1;
@@ -736,6 +840,22 @@ static int decode_and_play_frame(void *dec, const uint8_t *frame_data,
 static void do_play_message(int32_t id)
 {
     const uint32_t playback_rate = voice_audio_get_playback_rate();
+    char path[VOICE_MESSAGE_URL_MAX];
+    char url[128];
+    char header[VOICE_MESSAGE_TOKEN_MAX + 16u];
+    esp_http_client_config_t config;
+    esp_http_client_handle_t client = NULL;
+    uint8_t *http_in = NULL;
+    size_t pcm_cap = VOICE_MESSAGE_PLAY_PCM_CAP;
+    uint8_t *pcm_out = NULL;
+    int16_t *resampled = NULL;
+    void *dec = NULL;
+    bool ok = false;
+    bool any_pcm = false;
+    bool stream_started = false;
+    int status = 0;
+    uint32_t total_bytes = 0;
+
     if (playback_rate == 0u) return;
 
     s_playing = true;
@@ -744,53 +864,47 @@ static void do_play_message(int32_t id)
     notify_update();
     ESP_LOGI(TAG, "playing message %ld", (long)id);
 
-    char path[VOICE_MESSAGE_URL_MAX];
     if (!voice_message_format_audio_path(id, path, sizeof(path))) {
         s_playing = false;
         s_playing_id = 0;
         notify_update();
         return;
     }
-    char url[128];
     snprintf(url, sizeof(url), "%s%s", VOICE_MESSAGE_SERVER_URL, path);
-    const esp_http_client_config_t config = {
-        .url = url,
-        .method = HTTP_METHOD_GET,
-        .timeout_ms = VOICE_MESSAGE_HTTP_TIMEOUT_MS,
-        .buffer_size = 1024,
-        .buffer_size_tx = 512,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (client == NULL) {
-        s_playing = false;
-        s_playing_id = 0;
-        notify_update();
-        return;
-    }
-    char header[VOICE_MESSAGE_TOKEN_MAX + 16u];
-    snprintf(header, sizeof(header), "Bearer %s", s_token);
-    esp_http_client_set_header(client, "Authorization", header);
 
-    uint8_t *http_in = (uint8_t *)malloc(VOICE_MESSAGE_PLAY_INPUT_CAP);
-    size_t pcm_cap = VOICE_MESSAGE_PLAY_PCM_CAP;
-    uint8_t *pcm_out = (uint8_t *)malloc(pcm_cap);
-    int16_t *mono = (int16_t *)malloc(VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES * sizeof(int16_t));
-    int16_t *resampled = (int16_t *)malloc(VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES * sizeof(int16_t));
-    void *dec = NULL;
-    bool ok = false;
-    bool any_pcm = false;
-    bool stream_started = false;
-    int status = 0;
-    uint32_t total_bytes = 0;
-
-    if (http_in == NULL || pcm_out == NULL || mono == NULL || resampled == NULL) {
-        ESP_LOGE(TAG, "playback buffer allocation failed");
-        goto cleanup;
-    }
+    /* Initialise PVMP3 before allocating HTTP/stream buffers so its ~28 KB of
+     * lazy-init allocations get the largest free heap block instead of failing
+     * with ret 10 after a fragmented heap. */
     if (esp_mp3_dec_open(NULL, 0, &dec) != ESP_AUDIO_ERR_OK || dec == NULL) {
         ESP_LOGE(TAG, "mp3 decoder open failed");
         goto cleanup;
     }
+    if (!warm_up_mp3_decoder(dec)) {
+        ESP_LOGE(TAG, "mp3 decoder warmup failed");
+        goto cleanup;
+    }
+    ESP_LOGI(TAG, "mp3 decoder ready (heap free=%lu)", (unsigned long)esp_get_free_heap_size());
+
+    pcm_out = (uint8_t *)malloc(pcm_cap);
+    http_in = (uint8_t *)malloc(VOICE_MESSAGE_PLAY_INPUT_CAP);
+    if (http_in == NULL || pcm_out == NULL) {
+        ESP_LOGE(TAG, "playback buffer allocation failed");
+        goto cleanup;
+    }
+
+    memset(&config, 0, sizeof(config));
+    config.url = url;
+    config.method = HTTP_METHOD_GET;
+    config.timeout_ms = VOICE_MESSAGE_HTTP_TIMEOUT_MS;
+    config.buffer_size = 1024;
+    config.buffer_size_tx = 512;
+    client = esp_http_client_init(&config);
+    if (client == NULL) {
+        ESP_LOGE(TAG, "http client init failed");
+        goto cleanup;
+    }
+    snprintf(header, sizeof(header), "Bearer %s", s_token);
+    esp_http_client_set_header(client, "Authorization", header);
     if (esp_http_client_open(client, 0) != ESP_OK) {
         ESP_LOGW(TAG, "audio download open failed for message %ld", (long)id);
         goto cleanup;
@@ -841,7 +955,7 @@ static void do_play_message(int32_t id)
                 break;
             }
             const int decoded = decode_and_play_frame(dec, http_in + frame_pos, &frame,
-                                                      &pcm_out, &pcm_cap, mono, resampled,
+                                                      &pcm_out, &pcm_cap, &resampled,
                                                       playback_rate, &any_pcm);
             if (decoded < 0) {
                 play_failed = true;
@@ -881,8 +995,10 @@ static void do_play_message(int32_t id)
     ok = true;
 
 cleanup:
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+    if (client != NULL) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+    }
     if (dec != NULL) esp_mp3_dec_close(dec);
     if (stream_started) {
         voice_audio_stream_end();
@@ -892,10 +1008,10 @@ cleanup:
     }
     free(http_in);
     free(pcm_out);
-    free(mono);
     free(resampled);
 
     if (ok) {
+        voice_message_play_retry_reset(&s_play_retry);
         if (voice_message_queue_mark_read(&s_queue, id)) {
             char read_path[VOICE_MESSAGE_URL_MAX];
             if (voice_message_format_read_path(id, read_path, sizeof(read_path))) {
@@ -920,7 +1036,12 @@ cleanup:
         emit_event(VOICE_MESSAGE_EV_UPDATE, NULL);
     } else {
         strlcpy(s_error, "语音暂未就绪", sizeof(s_error));
-        s_next_play_retry_ms = now_ms() + VOICE_MESSAGE_PLAY_RETRY_MS;
+        if (voice_message_play_retry_on_failure(&s_play_retry, id)) {
+            s_next_play_retry_ms = now_ms() + VOICE_MESSAGE_PLAY_RETRY_MS;
+        } else {
+            s_next_play_retry_ms = INT64_MAX;
+            ESP_LOGW(TAG, "auto replay paused for message %ld until user replay", (long)id);
+        }
         s_playing = false;
         s_playing_id = 0;
         notify_update();
@@ -1228,6 +1349,8 @@ static void process_commands(void)
         do_discard_recording();
     }
     if (cmds & MSG_CMD_REPLAY_LATEST) {
+        voice_message_play_retry_reset(&s_play_retry);
+        s_next_play_retry_ms = 0;
         s_replay_latest = true;
         s_next_poll_ms = 0;
     }
@@ -1368,6 +1491,7 @@ esp_err_t voice_message_init(const voice_message_config_t *cfg)
     s_was_online = false;
     s_idle = false;
     s_replay_latest = false;
+    voice_message_play_retry_reset(&s_play_retry);
     s_next_poll_ms = 0;
     s_next_bind_poll_ms = 0;
     s_next_bind_code_ms = 0;

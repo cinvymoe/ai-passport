@@ -73,6 +73,17 @@ void voice_message_queue_clear_unread(voice_message_queue_t *q);
 int32_t voice_message_queue_unread(const voice_message_queue_t *q);
 bool voice_message_queue_has_pending_read(const voice_message_queue_t *q);
 
+/* ---- automatic playback retry after failures ---- */
+#define VOICE_MESSAGE_PLAY_MAX_CONSECUTIVE_FAILURES 2u
+
+typedef struct {
+    int32_t message_id;
+    uint32_t failures;
+} voice_message_play_retry_t;
+
+void voice_message_play_retry_reset(voice_message_play_retry_t *retry);
+bool voice_message_play_retry_on_failure(voice_message_play_retry_t *retry, int32_t id);
+
 /* ---- recording command ordering (OK release vs delayed start) ---- */
 typedef enum {
     VOICE_MESSAGE_REC_CMD_NONE = 0,

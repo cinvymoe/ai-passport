@@ -635,6 +635,28 @@ const voice_message_item_t *voice_message_queue_latest_unread(const voice_messag
     return &q->items[q->count - 1u];
 }
 
+void voice_message_play_retry_reset(voice_message_play_retry_t *retry)
+{
+    if (retry != NULL) {
+        memset(retry, 0, sizeof(*retry));
+    }
+}
+
+bool voice_message_play_retry_on_failure(voice_message_play_retry_t *retry, int32_t id)
+{
+    if (retry == NULL || id <= 0) {
+        return false;
+    }
+    if (retry->message_id != id) {
+        retry->message_id = id;
+        retry->failures = 0u;
+    }
+    if (retry->failures < VOICE_MESSAGE_PLAY_MAX_CONSECUTIVE_FAILURES) {
+        retry->failures++;
+    }
+    return retry->failures < VOICE_MESSAGE_PLAY_MAX_CONSECUTIVE_FAILURES;
+}
+
 bool voice_message_queue_mark_read(voice_message_queue_t *q, int32_t id)
 {
     if (q == NULL || id <= 0) {
