@@ -38,7 +38,6 @@ typedef enum {
     VOICE_XIAOZHI_EVENT_AUDIO_OPUS,
     VOICE_XIAOZHI_EVENT_ERROR,
     VOICE_XIAOZHI_EVENT_SYSTEM_CMD,
-    VOICE_XIAOZHI_EVENT_STT_REJECTED,
 } voice_xiaozhi_event_type_t;
 
 typedef enum {

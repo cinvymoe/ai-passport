@@ -46,7 +46,6 @@ typedef enum {
     VOICE_EVENT_AUDIO_PLAYBACK_DONE,
     VOICE_EVENT_ERROR,
     VOICE_EVENT_BATTERY,
-    VOICE_EVENT_STT_REJECTED,
 } voice_state_event_type_t;
 
 typedef enum {

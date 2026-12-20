@@ -611,58 +611,6 @@ static bool test_tts_and_playback(void)
     return true;
 }
 
-static bool test_stt_rejected(void)
-{
-    fixture_t f;
-    uint32_t actions;
-
-    /* THINKING -> IDLE without touching the session. */
-    CHECK(reach_idle(&f));
-    (void)send_type(&f, VOICE_EVENT_OK_CLICK);
-    CHECK(f.state == VOICE_STATE_LISTENING);
-    (void)send_type(&f, VOICE_EVENT_OK_CLICK);
-    CHECK(f.state == VOICE_STATE_THINKING);
-    actions = send_type(&f, VOICE_EVENT_STT_REJECTED);
-    CHECK(f.state == VOICE_STATE_IDLE);
-    CHECK(actions == VOICE_ACTION_UPDATE_UI);
-    CHECK(f.snap.session_connected);
-    CHECK(f.snap.error[0] == '\0');
-
-    /* The next OK starts a fresh listen turn. */
-    actions = send_type(&f, VOICE_EVENT_OK_CLICK);
-    CHECK(f.state == VOICE_STATE_LISTENING);
-    CHECK(actions == (VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
-
-    /* LISTENING -> IDLE. */
-    CHECK(reach_idle(&f));
-    (void)send_type(&f, VOICE_EVENT_OK_CLICK);
-    CHECK(f.state == VOICE_STATE_LISTENING);
-    actions = send_type(&f, VOICE_EVENT_STT_REJECTED);
-    CHECK(f.state == VOICE_STATE_IDLE);
-    CHECK(actions == VOICE_ACTION_UPDATE_UI);
-
-    /* SPEAKING -> IDLE. */
-    CHECK(reach_idle(&f));
-    (void)send_type(&f, VOICE_EVENT_OK_CLICK);
-    (void)tts(&f, VOICE_TTS_SPEECH_STARTED);
-    CHECK(f.state == VOICE_STATE_SPEAKING);
-    actions = send_type(&f, VOICE_EVENT_STT_REJECTED);
-    CHECK(f.state == VOICE_STATE_IDLE);
-    CHECK(actions == VOICE_ACTION_UPDATE_UI);
-
-    /* Outside listening/thinking/speaking the event is a no-op. */
-    actions = send_type(&f, VOICE_EVENT_STT_REJECTED);
-    CHECK(f.state == VOICE_STATE_IDLE);
-    CHECK(actions == VOICE_ACTION_NONE);
-    CHECK(boot(&f, true, false) ==
-          (VOICE_ACTION_CONNECT_WIFI | VOICE_ACTION_UPDATE_UI));
-    CHECK(f.state == VOICE_STATE_CONNECTING);
-    actions = send_type(&f, VOICE_EVENT_STT_REJECTED);
-    CHECK(f.state == VOICE_STATE_CONNECTING);
-    CHECK(actions == VOICE_ACTION_NONE);
-    return true;
-}
-
 static bool test_volume(void)
 {
     fixture_t f;
@@ -919,7 +867,6 @@ int main(void)
         {"session", test_session},
         {"ok_click", test_ok_click},
         {"tts_and_playback", test_tts_and_playback},
-        {"stt_rejected", test_stt_rejected},
         {"volume", test_volume},
         {"long_ok", test_long_ok},
         {"ok_click_unread_message", test_ok_click_unread_message},

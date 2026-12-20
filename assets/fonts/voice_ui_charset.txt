@@ -15,7 +15,6 @@ U+518D	再
 U+51FA	出
 U+5269	剩
 U+52A8	动
-U+52A9	助
 U+53D1	发
 U+53EF	可
 U+540D	名
@@ -102,7 +101,6 @@ U+957F	长
 U+97F3	音
 U+9891	频
 U+FF0C	，
-U+FF1A	：
 
-# Total required code points: 196
-# Non-ASCII code points: 101
+# Total required code points: 194
+# Non-ASCII code points: 99
