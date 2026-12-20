@@ -12,7 +12,6 @@ U+518D	再
 U+51FA	出
 U+5269	剩
 U+52A8	动
-U+52A9	助
 U+53D1	发
 U+540D	名
 U+540E	后
@@ -22,9 +21,11 @@ U+56DE	回
 U+5728	在
 U+5740	址
 U+5931	失
+U+59CB	始
 U+5B8C	完
 U+5BC6	密
 U+5C0F	小
+U+5F00	开
 U+5F85	待
 U+601D	思
 U+6210	成
@@ -58,7 +59,6 @@ U+8003	考
 U+8046	聆
 U+8BD5	试
 U+8BDD	话
-U+8BED	语
 U+8BEF	误
 U+8BF4	说
 U+8BF7	请
@@ -71,7 +71,6 @@ U+91CF	量
 U+9519	错
 U+97F3	音
 U+FF0C	，
-U+FF1A	：
 
-# Total required code points: 165
-# Non-ASCII code points: 70
+# Total required code points: 164
+# Non-ASCII code points: 69

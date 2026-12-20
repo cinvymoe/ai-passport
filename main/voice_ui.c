@@ -23,7 +23,7 @@ static const char *TAG = "voice_ui";
  * that every code point has a real glyph in all four generated fonts.
  */
 // >>> VOICE_UI_TEXT_BEGIN
-#define VOICE_TXT_APP_NAME          "AI 语音助手"
+#define VOICE_TXT_APP_NAME          "橙小伴"
 #define VOICE_TXT_APP_CAPTION       "AI PASSPORT"
 #define VOICE_TXT_STATUS_BOOT       "正在启动…"
 #define VOICE_TXT_STATUS_CONNECTING "正在连接…"
@@ -46,7 +46,7 @@ static const char *TAG = "voice_ui";
 #define VOICE_TXT_ACT_REMAIN_SUFFIX "秒"
 #define VOICE_TXT_ACT_WAIT          "等待激活完成…"
 #define VOICE_TXT_IDLE_TITLE        "待机"
-#define VOICE_TXT_IDLE_HINT         "按 OK 说：橙小伴"
+#define VOICE_TXT_IDLE_HINT         "按 OK 开始说话"
 #define VOICE_TXT_LISTEN_TITLE      "聆听中"
 #define VOICE_TXT_LISTEN_HINT       "请说话，再按 OK 结束"
 #define VOICE_TXT_THINK_TITLE       "思考中…"
@@ -1049,7 +1049,17 @@ esp_err_t voice_ui_init(void)
 void voice_ui_apply(const voice_ui_model_t *model)
 {
     if (model == NULL || !s_initialized) return;
-    if (!bsp_lvgl_lock(pdMS_TO_TICKS(200))) return;
+    if (!bsp_lvgl_lock(pdMS_TO_TICKS(200))) {
+        static TickType_t last_warn_tick;
+        static bool warned;
+        TickType_t now = xTaskGetTickCount();
+        if (!warned || (now - last_warn_tick) >= pdMS_TO_TICKS(1000)) {
+            warned = true;
+            last_warn_tick = now;
+            ESP_LOGW(TAG, "LVGL lock timeout; UI update skipped");
+        }
+        return;
+    }
     if (s_initialized) {
         apply_model_locked(model);
     }

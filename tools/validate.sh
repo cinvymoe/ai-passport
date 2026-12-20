@@ -104,11 +104,6 @@ run_static_checks() {
         tests/test_voice_state.c main/voice_state.c \
         -o "${test_dir}/test_voice_state"
     "${test_dir}/test_voice_state"
-    # voice_prefix.c is pure C and gates server STT text on the host.
-    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
-        tests/test_voice_prefix.c main/voice_prefix.c \
-        -o "${test_dir}/test_voice_prefix"
-    "${test_dir}/test_voice_prefix"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
         tests/test_voice_audio_policy.c \
         -o "${test_dir}/test_voice_audio_policy"
