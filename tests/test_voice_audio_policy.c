@@ -43,6 +43,9 @@ int main(void)
     assert(VOICE_AUDIO_ENCODE_RATE_HZ == 16000u);
     assert(VOICE_AUDIO_MAX_PACKET_BYTES <= 2048u);
     assert(VOICE_AUDIO_QUEUE_DEPTH >= 12u && VOICE_AUDIO_QUEUE_DEPTH <= 20u);
+    /* C3 soft-float Opus/SILK VLAs overflow a 20 KB capture stack. */
+    assert(VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES >= 28672u);
+    assert(VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES >= 24576u);
 
     printf("voice audio policy tests: PASS\n");
     return 0;

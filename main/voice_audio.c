@@ -121,7 +121,7 @@ static uint32_t heap_internal_largest(void)
 static uint8_t *alloc_capture_stack(void)
 {
     return (uint8_t *)heap_caps_aligned_alloc(
-        portBYTE_ALIGNMENT, VOICE_AUDIO_TASK_STACK_BYTES,
+        portBYTE_ALIGNMENT, VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES,
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
@@ -888,7 +888,16 @@ esp_err_t voice_audio_start_listen(void)
     esp_err_t err = open_encoder_locked();
     uint32_t heap_after_encoder = heap_internal_free();
     if (err == ESP_OK) {
+        uint32_t stack_free_before = heap_internal_free();
+        uint32_t stack_largest_before = heap_internal_largest();
         s_capture_stack = alloc_capture_stack();
+        ESP_LOGI(TAG,
+                 "capture stack alloc: size=%u free_before=%lu largest_before=%lu free_after=%lu largest_after=%lu",
+                 (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES,
+                 (unsigned long)stack_free_before,
+                 (unsigned long)stack_largest_before,
+                 (unsigned long)heap_internal_free(),
+                 (unsigned long)heap_internal_largest());
         if (s_capture_stack == NULL) {
             ESP_LOGW(TAG,
                      "capture stack alloc after encoder failed: free=%lu min=%lu largest=%lu; retry before encoder",
@@ -896,7 +905,16 @@ esp_err_t voice_audio_start_listen(void)
                      (unsigned long)heap_internal_min(),
                      (unsigned long)heap_internal_largest());
             close_encoder_locked();
+            stack_free_before = heap_internal_free();
+            stack_largest_before = heap_internal_largest();
             s_capture_stack = alloc_capture_stack();
+            ESP_LOGI(TAG,
+                     "capture stack alloc retry: size=%u free_before=%lu largest_before=%lu free_after=%lu largest_after=%lu",
+                     (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES,
+                     (unsigned long)stack_free_before,
+                     (unsigned long)stack_largest_before,
+                     (unsigned long)heap_internal_free(),
+                     (unsigned long)heap_internal_largest());
             if (s_capture_stack != NULL) {
                 heap_before_encoder = heap_internal_free();
                 err = open_encoder_locked();
@@ -908,7 +926,7 @@ esp_err_t voice_audio_start_listen(void)
                              (unsigned long)heap_internal_free(),
                              (unsigned long)heap_internal_min(),
                              (unsigned long)heap_internal_largest(),
-                             (unsigned)VOICE_AUDIO_TASK_STACK_BYTES);
+                             (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES);
                     free_capture_stack();
                 }
             } else {
@@ -918,7 +936,7 @@ esp_err_t voice_audio_start_listen(void)
                          (unsigned long)heap_internal_free(),
                          (unsigned long)heap_internal_min(),
                          (unsigned long)heap_internal_largest(),
-                         (unsigned)VOICE_AUDIO_TASK_STACK_BYTES);
+                         (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES);
                 err = ESP_ERR_NO_MEM;
             }
         }
@@ -928,7 +946,7 @@ esp_err_t voice_audio_start_listen(void)
                  esp_err_to_name(err), (unsigned long)heap_before_encoder,
                  (unsigned long)heap_internal_min(),
                  (unsigned long)heap_internal_largest(),
-                 (unsigned)VOICE_AUDIO_TASK_STACK_BYTES);
+                 (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES);
     }
     if (err != ESP_OK) {
         xSemaphoreGive(s_ctrl_mutex);
@@ -941,14 +959,14 @@ esp_err_t voice_audio_start_listen(void)
     }
     s_listen_stop_requested = false;
     s_capture_task = xTaskCreateStatic(capture_task, "va_capture",
-                                       VOICE_AUDIO_TASK_STACK_BYTES, NULL,
+                                       VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES, NULL,
                                        VOICE_AUDIO_CAPTURE_TASK_PRIORITY,
                                        (StackType_t *)s_capture_stack, &s_capture_tcb);
     if (s_capture_task == NULL) {
         ESP_LOGE(TAG,
                  "capture task create failed: %s stack=%u before=%lu after_encoder=%lu free=%lu min=%lu largest=%lu",
                  esp_err_to_name(ESP_ERR_NO_MEM),
-                 (unsigned)VOICE_AUDIO_TASK_STACK_BYTES,
+                 (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES,
                  (unsigned long)heap_before_encoder,
                  (unsigned long)heap_after_encoder,
                  (unsigned long)heap_internal_free(),
@@ -982,7 +1000,7 @@ esp_err_t voice_audio_start_listen(void)
              (unsigned long)heap_internal_free(),
              (unsigned long)heap_internal_min(),
              (unsigned long)heap_internal_largest(),
-             (unsigned)VOICE_AUDIO_TASK_STACK_BYTES);
+             (unsigned)VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES);
     xSemaphoreGive(s_ctrl_mutex);
     return ESP_OK;
 }
@@ -1060,13 +1078,13 @@ esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample
     if (s_playback_task == NULL) {
         while (xSemaphoreTake(s_playback_exited_sem, 0) == pdTRUE) {
         }
-        if (xTaskCreate(playback_task, "va_playback", VOICE_AUDIO_TASK_STACK_BYTES, NULL,
+        if (xTaskCreate(playback_task, "va_playback", VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES, NULL,
                         VOICE_AUDIO_PLAYBACK_TASK_PRIORITY, &s_playback_task) != pdPASS) {
             s_playback_task = NULL;
             ESP_LOGE(TAG,
                      "playback task create failed: %s stack=%u free=%lu min=%lu largest=%lu",
                      esp_err_to_name(ESP_ERR_NO_MEM),
-                     (unsigned)VOICE_AUDIO_TASK_STACK_BYTES,
+                     (unsigned)VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES,
                      (unsigned long)heap_internal_free(),
                      (unsigned long)heap_internal_min(),
                      (unsigned long)heap_internal_largest());
@@ -1080,7 +1098,7 @@ esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample
                  (unsigned long)heap_internal_free(),
                  (unsigned long)heap_internal_min(),
                  (unsigned long)heap_internal_largest(),
-                 (unsigned)VOICE_AUDIO_TASK_STACK_BYTES);
+                 (unsigned)VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES);
     }
     bool queued = (xQueueSend(s_play_queue, &pkt, 0) == pdTRUE);
     xSemaphoreGive(s_play_lock);
