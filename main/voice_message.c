@@ -33,12 +33,14 @@ static const char *TAG = "voice_msg";
 #define VOICE_MESSAGE_UPLOAD_TIMEOUT_MS 15000
 #define VOICE_MESSAGE_POLL_PERIOD_MS 3000
 #define VOICE_MESSAGE_BIND_POLL_PERIOD_MS 2000
+#define VOICE_MESSAGE_BOUND_STATUS_REFRESH_MS 30000
 #define VOICE_MESSAGE_RETRY_PERIOD_MS 3000
 #define VOICE_MESSAGE_BOUND_NOTICE_MS 3000
 #define VOICE_MESSAGE_PLAY_RETRY_MS 5000
 #define VOICE_MESSAGE_PLAY_WAIT_MS 30000
 #define VOICE_MESSAGE_REMIND_PERIOD_MS 2000
-#define VOICE_MESSAGE_HTTP_BUF_SIZE 6144u
+#define VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE 2048u
+#define VOICE_MESSAGE_HTTP_BODY_MAX 65536u
 #define VOICE_MESSAGE_TOKEN_MAX 160u
 #define VOICE_MESSAGE_BOUNDARY "----AIPassportMsgBoundary"
 #define VOICE_MESSAGE_PLAY_INPUT_CAP 4096u
@@ -61,6 +63,7 @@ static SemaphoreHandle_t s_status_mutex;
 static portMUX_TYPE s_rec_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_cmd_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_commands;
+static bool s_stop_requested;
 
 static char s_device_id[VOICE_MESSAGE_DEVICE_ID_LEN + 1u];
 static char s_token[VOICE_MESSAGE_TOKEN_MAX];
@@ -90,7 +93,7 @@ static int64_t s_next_play_retry_ms;
 static int64_t s_next_remind_ms;
 static bool s_was_online;
 
-static char s_http_buf[VOICE_MESSAGE_HTTP_BUF_SIZE];
+static char s_http_buf[VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE];
 static voice_message_item_t s_poll_items[VOICE_MESSAGE_QUEUE_CAP];
 static voice_message_status_t s_status;
 
@@ -133,6 +136,9 @@ static void refresh_status(void)
     }
     st.unread_count = voice_message_queue_unread(&s_queue);
     st.queued_count = (int32_t)s_queue.count;
+    if (st.queued_count <= 0 && st.unread_count > 0) {
+        st.unread_count = 0;
+    }
     portENTER_CRITICAL(&s_rec_mux);
     st.recording = s_rec_session && s_rec.state == VOICE_MESSAGE_REC_RECORDING && !s_rec_stopping;
     st.recording_ms = voice_message_record_elapsed_ms(&s_rec);
@@ -253,17 +259,40 @@ static bool http_write_all(esp_http_client_handle_t client, const void *data, si
     return true;
 }
 
-static void http_read_body(esp_http_client_handle_t client, char *out, size_t out_size)
+static bool http_read_body(esp_http_client_handle_t client, char *out, size_t out_size,
+                           int64_t header_len)
 {
-    if (out == NULL || out_size == 0) return;
+    if (out == NULL || out_size == 0) return true;
     out[0] = '\0';
+    if (!voice_message_http_body_fits(header_len, out_size)) {
+        return false;
+    }
     size_t len = 0;
+    bool failed = false;
     while (len + 1u < out_size) {
         const int r = esp_http_client_read(client, out + len, (int)(out_size - 1u - len));
-        if (r <= 0) break;
+        if (r < 0) {
+            failed = true;
+            break;
+        }
+        if (r == 0) break;
         len += (size_t)r;
     }
+    if (!failed && !voice_message_http_body_complete(len, header_len)) {
+        failed = true;
+    }
+    if (!failed && header_len < 0 && len + 1u >= out_size) {
+        char extra = 0;
+        const int r = esp_http_client_read(client, &extra, 1);
+        if (r > 0) failed = true;
+        else if (r < 0) failed = true;
+    }
+    if (failed) {
+        out[0] = '\0';
+        return false;
+    }
     out[len] = '\0';
+    return true;
 }
 
 static esp_err_t http_json_request(bool post, const char *path, const char *body, bool auth,
@@ -298,13 +327,128 @@ static esp_err_t http_json_request(bool post, const char *path, const char *body
     }
     if (err == ESP_OK) {
         const int64_t header_len = esp_http_client_fetch_headers(client);
-        if (header_len < 0) {
-            err = ESP_FAIL;
-        } else {
-            const int status = esp_http_client_get_status_code(client);
-            if (status_out != NULL) *status_out = status;
-            if (out != NULL && out_size > 0) {
-                http_read_body(client, out, out_size);
+        const int status = esp_http_client_get_status_code(client);
+        if (status_out != NULL) *status_out = status;
+        if (out != NULL && out_size > 0) {
+            if (!http_read_body(client, out, out_size, header_len)) {
+                ESP_LOGW(TAG, "response truncated or too large for %s (len %ld, buf %u)",
+                         path, (long)header_len, (unsigned)out_size);
+                err = ESP_ERR_INVALID_SIZE;
+            }
+        }
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return err;
+}
+
+static esp_err_t http_json_request_alloc(bool post, const char *path, const char *body, bool auth,
+                                         char **out, size_t max_bytes, int *status_out)
+{
+    if (status_out != NULL) *status_out = 0;
+    if (out != NULL) *out = NULL;
+    char url[128];
+    snprintf(url, sizeof(url), "%s%s", VOICE_MESSAGE_SERVER_URL, path);
+    const esp_http_client_config_t config = {
+        .url = url,
+        .method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET,
+        .timeout_ms = VOICE_MESSAGE_HTTP_TIMEOUT_MS,
+        .buffer_size = 1024,
+        .buffer_size_tx = 512,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL) return ESP_ERR_NO_MEM;
+
+    if (auth && s_token[0] != '\0') {
+        char header[VOICE_MESSAGE_TOKEN_MAX + 16u];
+        snprintf(header, sizeof(header), "Bearer %s", s_token);
+        esp_http_client_set_header(client, "Authorization", header);
+    }
+    if (post) {
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+    }
+
+    const size_t body_len = body != NULL ? strlen(body) : 0u;
+    esp_err_t err = esp_http_client_open(client, (int)body_len);
+    if (err == ESP_OK && body_len > 0 && !http_write_all(client, body, body_len)) {
+        err = ESP_FAIL;
+    }
+    if (err == ESP_OK) {
+        const int64_t header_len = esp_http_client_fetch_headers(client);
+        const int status = esp_http_client_get_status_code(client);
+        if (status_out != NULL) *status_out = status;
+        if (out != NULL) {
+            size_t cap = 0;
+            if (header_len >= 0) {
+                if (!voice_message_http_body_fits(header_len, max_bytes)) {
+                    ESP_LOGW(TAG, "response too large for %s (len %ld, cap %u)", path,
+                             (long)header_len, (unsigned)max_bytes);
+                    err = ESP_ERR_INVALID_SIZE;
+                } else {
+                    cap = (size_t)header_len + 1u;
+                }
+            } else {
+                cap = 1024u < max_bytes ? 1024u : max_bytes;
+            }
+            if (err == ESP_OK && cap == 0) {
+                err = ESP_ERR_INVALID_SIZE;
+            }
+            if (err == ESP_OK) {
+                char *buf = malloc(cap);
+                if (buf == NULL) {
+                    err = ESP_ERR_NO_MEM;
+                } else {
+                    size_t len = 0;
+                    while (err == ESP_OK) {
+                        if (len + 1u >= cap) {
+                            if (header_len >= 0 && (int64_t)len >= header_len) {
+                                break;
+                            }
+                            if (cap >= max_bytes) {
+                                char extra = 0;
+                                const int r = esp_http_client_read(client, &extra, 1);
+                                if (r > 0) {
+                                    ESP_LOGW(TAG, "response exceeds %u bytes for %s",
+                                             (unsigned)max_bytes, path);
+                                    err = ESP_ERR_INVALID_SIZE;
+                                } else if (r < 0) {
+                                    err = ESP_FAIL;
+                                }
+                                break;
+                            }
+                            size_t new_cap = cap * 2u;
+                            if (new_cap > max_bytes) new_cap = max_bytes;
+                            char *grown = realloc(buf, new_cap);
+                            if (grown == NULL) {
+                                err = ESP_ERR_NO_MEM;
+                                break;
+                            }
+                            buf = grown;
+                            cap = new_cap;
+                            continue;
+                        }
+                        const int r = esp_http_client_read(client, buf + len,
+                                                           (int)(cap - 1u - len));
+                        if (r < 0) {
+                            err = ESP_FAIL;
+                            break;
+                        }
+                        if (r == 0) break;
+                        len += (size_t)r;
+                    }
+                    if (err == ESP_OK &&
+                        !voice_message_http_body_complete(len, header_len)) {
+                        ESP_LOGW(TAG, "response truncated for %s (%u/%ld bytes)", path,
+                                 (unsigned)len, (long)header_len);
+                        err = ESP_ERR_INVALID_SIZE;
+                    }
+                    if (err == ESP_OK) {
+                        buf[len] = '\0';
+                        *out = buf;
+                    } else {
+                        free(buf);
+                    }
+                }
             }
         }
     }
@@ -385,7 +529,8 @@ static void do_poll_bind_status(void)
         return;
     }
     const int64_t now = now_ms();
-    s_next_bind_poll_ms = now + VOICE_MESSAGE_BIND_POLL_PERIOD_MS;
+    s_next_bind_poll_ms = now + (s_bound ? VOICE_MESSAGE_BOUND_STATUS_REFRESH_MS
+                                         : VOICE_MESSAGE_BIND_POLL_PERIOD_MS);
     if (err != ESP_OK || status != 200) {
         return;
     }
@@ -396,41 +541,72 @@ static void do_poll_bind_status(void)
     }
     if (bound) {
         const bool was_bound = s_bound;
+        const bool count_changed = s_parent_count != parent_count;
         s_bound = true;
         s_parent_count = parent_count;
         s_bind_code[0] = '\0';
         s_qr_uri[0] = '\0';
         s_bind_code_expire_ms = 0;
-        nvs_save_u8(VOICE_MESSAGE_NVS_KEY_BOUND, 1u);
-        nvs_save_i32(VOICE_MESSAGE_NVS_KEY_PARENT_COUNT, parent_count);
         if (!was_bound) {
+            nvs_save_u8(VOICE_MESSAGE_NVS_KEY_BOUND, 1u);
+            nvs_save_i32(VOICE_MESSAGE_NVS_KEY_PARENT_COUNT, parent_count);
             s_bound_notice = true;
             s_bound_notice_until_ms = now + VOICE_MESSAGE_BOUND_NOTICE_MS;
             s_next_poll_ms = 0;
             ESP_LOGI(TAG, "device bound (parents=%ld)", (long)parent_count);
+            notify_update();
+        } else if (count_changed) {
+            nvs_save_i32(VOICE_MESSAGE_NVS_KEY_PARENT_COUNT, parent_count);
+            ESP_LOGI(TAG, "parent count updated: %ld", (long)parent_count);
+            notify_update();
         }
+    } else if (s_bound) {
+        s_bound = false;
+        s_parent_count = 0;
+        s_bind_code[0] = '\0';
+        s_qr_uri[0] = '\0';
+        s_bind_code_expire_ms = 0;
+        s_next_bind_code_ms = 0;
+        s_next_bind_poll_ms = now;
+        s_next_poll_ms = 0;
+        nvs_save_u8(VOICE_MESSAGE_NVS_KEY_BOUND, 0u);
+        nvs_save_i32(VOICE_MESSAGE_NVS_KEY_PARENT_COUNT, 0);
+        ESP_LOGW(TAG, "device unbound by server");
         notify_update();
     }
 }
 
 static void do_poll_messages(void)
 {
+    char *body = NULL;
     int status = 0;
-    const esp_err_t err = http_json_request(false, "/api/device/messages?unread=1", NULL, true,
-                                            s_http_buf, sizeof(s_http_buf), &status);
+    const esp_err_t err = http_json_request_alloc(false, "/api/device/messages?unread=1", NULL,
+                                                  true, &body, VOICE_MESSAGE_HTTP_BODY_MAX, &status);
     if (status == 401) {
+        free(body);
         handle_unauthorized();
         return;
     }
-    if (err != ESP_OK || status != 200) {
+    if (err != ESP_OK || status != 200 || body == NULL) {
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "unread request failed (http %d, err %s)", status, esp_err_to_name(err));
+        }
+        free(body);
         return;
     }
+    const size_t body_len = strlen(body);
     size_t count = 0;
     int32_t unread = 0;
-    if (voice_message_parse_unread(s_http_buf, s_poll_items, VOICE_MESSAGE_QUEUE_CAP,
-                                   &count, &unread) != 0) {
-        ESP_LOGW(TAG, "unread response parse failed");
+    const int parse_rc = voice_message_parse_unread(body, s_poll_items, VOICE_MESSAGE_QUEUE_CAP,
+                                                   &count, &unread);
+    free(body);
+    if (parse_rc != 0) {
+        ESP_LOGW(TAG, "unread response parse failed (%u bytes)", (unsigned)body_len);
         return;
+    }
+    if (count == 0 && unread > 0) {
+        ESP_LOGW(TAG, "unread_count %ld without messages; ignoring count", (long)unread);
+        unread = 0;
     }
     if (voice_message_queue_apply_unread(&s_queue, s_poll_items, count, unread)) {
         ESP_LOGI(TAG, "unread updated: %ld (queued %u)",
@@ -441,9 +617,8 @@ static void do_poll_messages(void)
 
 static void do_confirm_pending_read(void)
 {
-    const int32_t id = s_queue.read_pending_id;
-    if (id <= 0) {
-        voice_message_queue_read_confirmed(&s_queue);
+    int32_t id = 0;
+    if (!voice_message_queue_pending_read(&s_queue, &id)) {
         return;
     }
     char path[VOICE_MESSAGE_URL_MAX];
@@ -456,7 +631,7 @@ static void do_confirm_pending_read(void)
         return;
     }
     if (err == ESP_OK && (status == 200 || status == 204)) {
-        voice_message_queue_read_confirmed(&s_queue);
+        voice_message_queue_read_confirmed(&s_queue, id);
         s_next_read_retry_ms = 0;
         notify_update();
     } else {
@@ -731,7 +906,7 @@ cleanup:
                 if (read_status == 401) {
                     handle_unauthorized();
                 } else if (rerr == ESP_OK && (read_status == 200 || read_status == 204)) {
-                    voice_message_queue_read_confirmed(&s_queue);
+                    voice_message_queue_read_confirmed(&s_queue, id);
                 } else {
                     s_next_read_retry_ms = now_ms() + VOICE_MESSAGE_RETRY_PERIOD_MS;
                 }
@@ -801,7 +976,7 @@ static bool upload_recording(void)
                 if (header_len >= 0) {
                     status = esp_http_client_get_status_code(client);
                     if (status == 200 || status == 201) {
-                        http_read_body(client, s_http_buf, sizeof(s_http_buf));
+                        (void)http_read_body(client, s_http_buf, sizeof(s_http_buf), header_len);
                         int32_t upload_id = 0;
                         (void)voice_message_parse_upload(s_http_buf, &upload_id);
                         ok = true;
@@ -1035,13 +1210,15 @@ static void process_commands(void)
     taskENTER_CRITICAL(&s_cmd_mux);
     cmds = s_commands;
     s_commands = 0;
+    const voice_message_rec_cmd_t rec_cmd = voice_message_record_command_resolve(
+        (cmds & MSG_CMD_START_RECORD) != 0u, (cmds & MSG_CMD_STOP_RECORD) != 0u,
+        &s_stop_requested);
     taskEXIT_CRITICAL(&s_cmd_mux);
     if (cmds == 0u) return;
 
-    if (cmds & MSG_CMD_STOP_RECORD) {
+    if (rec_cmd == VOICE_MESSAGE_REC_CMD_STOP) {
         do_stop_recording();
-    }
-    if (cmds & MSG_CMD_START_RECORD) {
+    } else if (rec_cmd == VOICE_MESSAGE_REC_CMD_START) {
         do_start_recording();
     }
     if (cmds & MSG_CMD_RETRY_UPLOAD) {
@@ -1112,7 +1289,12 @@ static void message_task(void *arg)
             if (!s_registered) continue;
         }
 
-        if (!s_bound) {
+        if (s_bound) {
+            if (now >= s_next_bind_poll_ms) {
+                do_poll_bind_status();
+                if (!s_bound) continue;
+            }
+        } else {
             if (s_bind_code[0] == '\0' || now >= s_bind_code_expire_ms) {
                 if (now >= s_next_bind_code_ms) {
                     do_request_bind_code();
@@ -1193,6 +1375,7 @@ esp_err_t voice_message_init(const voice_message_config_t *cfg)
     s_next_read_retry_ms = 0;
     s_next_play_retry_ms = 0;
     s_next_remind_ms = 0;
+    s_stop_requested = false;
     s_rec_session = false;
     s_rec_stopping = false;
     s_rec_limit_reached = false;
@@ -1259,7 +1442,7 @@ bool voice_message_has_unread(void)
 {
     if (!s_initialized || s_status_mutex == NULL) return false;
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
-    const bool unread = s_status.unread_count > 0;
+    const bool unread = s_status.unread_count > 0 && s_status.queued_count > 0;
     xSemaphoreGive(s_status_mutex);
     return unread;
 }
@@ -1288,14 +1471,21 @@ uint32_t voice_message_recording_elapsed_ms(void)
 esp_err_t voice_message_start_recording(void)
 {
     if (!s_initialized) return ESP_ERR_INVALID_STATE;
-    submit_command(MSG_CMD_START_RECORD);
+    taskENTER_CRITICAL(&s_cmd_mux);
+    s_commands |= MSG_CMD_START_RECORD;
+    taskEXIT_CRITICAL(&s_cmd_mux);
+    if (s_task != NULL) xTaskNotifyGive(s_task);
     return ESP_OK;
 }
 
 void voice_message_stop_recording(void)
 {
     if (!s_initialized) return;
-    submit_command(MSG_CMD_STOP_RECORD);
+    taskENTER_CRITICAL(&s_cmd_mux);
+    s_stop_requested = true;
+    s_commands |= MSG_CMD_STOP_RECORD;
+    taskEXIT_CRITICAL(&s_cmd_mux);
+    if (s_task != NULL) xTaskNotifyGive(s_task);
 }
 
 void voice_message_retry_upload(void)
@@ -1321,6 +1511,7 @@ bool voice_message_capture_opus(const uint8_t *data, size_t len, uint32_t timest
     (void)timestamp_ms;
     if (!s_initialized) return false;
     bool swallowed = false;
+    bool add_ogg = false;
     portENTER_CRITICAL(&s_rec_mux);
     swallowed = s_rec_session;
     if (s_rec_session && !s_rec_stopping &&
@@ -1328,14 +1519,20 @@ bool voice_message_capture_opus(const uint8_t *data, size_t len, uint32_t timest
         data != NULL && len > 0u) {
         if (!voice_message_record_add_frame(&s_rec, len)) {
             s_rec_limit_reached = true;
-        } else if (!voice_message_ogg_add_frame(&s_ogg, data, len)) {
-            s_ogg.failed = true;
-            s_rec_limit_reached = true;
-        } else if (voice_message_record_should_auto_stop(&s_rec)) {
-            s_rec_limit_reached = true;
+        } else {
+            add_ogg = true;
+            if (voice_message_record_should_auto_stop(&s_rec)) {
+                s_rec_limit_reached = true;
+            }
         }
     }
     portEXIT_CRITICAL(&s_rec_mux);
+    if (add_ogg && !voice_message_ogg_add_frame(&s_ogg, data, len)) {
+        portENTER_CRITICAL(&s_rec_mux);
+        s_ogg.failed = true;
+        s_rec_limit_reached = true;
+        portEXIT_CRITICAL(&s_rec_mux);
+    }
     return swallowed;
 }
 

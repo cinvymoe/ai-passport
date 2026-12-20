@@ -32,7 +32,8 @@ typedef struct {
     voice_message_item_t items[VOICE_MESSAGE_QUEUE_CAP];
     size_t count;
     int32_t unread_count;
-    int32_t read_pending_id;
+    int32_t read_pending_ids[VOICE_MESSAGE_QUEUE_CAP];
+    size_t read_pending_count;
 } voice_message_queue_t;
 
 /* ---- device identity / bind ---- */
@@ -53,6 +54,10 @@ int voice_message_parse_unread(const char *json, voice_message_item_t *items, si
                                size_t *count, int32_t *unread_count);
 int voice_message_parse_upload(const char *json, int32_t *id);
 
+/* ---- HTTP response sizing helpers (host-testable) ---- */
+bool voice_message_http_body_fits(int64_t content_length, size_t buf_size);
+bool voice_message_http_body_complete(size_t received, int64_t content_length);
+
 /* ---- unread queue (ascending id order) ---- */
 void voice_message_queue_init(voice_message_queue_t *q);
 void voice_message_queue_clear(voice_message_queue_t *q);
@@ -62,10 +67,21 @@ bool voice_message_queue_apply_unread(voice_message_queue_t *q,
 const voice_message_item_t *voice_message_queue_oldest_unread(const voice_message_queue_t *q);
 const voice_message_item_t *voice_message_queue_latest_unread(const voice_message_queue_t *q);
 bool voice_message_queue_mark_read(voice_message_queue_t *q, int32_t id);
-void voice_message_queue_read_confirmed(voice_message_queue_t *q);
+bool voice_message_queue_pending_read(const voice_message_queue_t *q, int32_t *id);
+void voice_message_queue_read_confirmed(voice_message_queue_t *q, int32_t id);
 void voice_message_queue_clear_unread(voice_message_queue_t *q);
 int32_t voice_message_queue_unread(const voice_message_queue_t *q);
 bool voice_message_queue_has_pending_read(const voice_message_queue_t *q);
+
+/* ---- recording command ordering (OK release vs delayed start) ---- */
+typedef enum {
+    VOICE_MESSAGE_REC_CMD_NONE = 0,
+    VOICE_MESSAGE_REC_CMD_START,
+    VOICE_MESSAGE_REC_CMD_STOP,
+} voice_message_rec_cmd_t;
+
+voice_message_rec_cmd_t voice_message_record_command_resolve(bool cmd_start, bool cmd_stop,
+                                                              bool *stop_requested);
 
 /* ---- MP3 frame parsing (server TTS is audio/mpeg) ---- */
 typedef struct {

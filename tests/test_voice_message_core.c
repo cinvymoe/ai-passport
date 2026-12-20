@@ -1,6 +1,7 @@
 #include "voice_message_core.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(cond)                                                           \
@@ -92,7 +93,7 @@ static bool test_parse_unread_and_queue(void)
         "\"audio_url\":\"/api/audio/7\",\"created_at\":1700000001,\"read\":false},"
         "{\"id\":9,\"from\":\"parent\",\"text\":\"third\","
         "\"audio_url\":\"/api/audio/9\",\"created_at\":1700000003,\"read\":false}]}";
-    voice_message_item_t items[8];
+    voice_message_item_t items[VOICE_MESSAGE_QUEUE_CAP];
     size_t count = 0;
     int32_t unread = 0;
     CHECK(voice_message_parse_unread(json, items, 8, &count, &unread) == 0);
@@ -122,7 +123,7 @@ static bool test_parse_unread_and_queue(void)
     CHECK(!voice_message_queue_apply_unread(&q, items, count, unread));
     CHECK(q.count == 2 && q.unread_count == 2);
     CHECK(q.items[0].id == 9 && q.items[1].id == 12);
-    voice_message_queue_read_confirmed(&q);
+    voice_message_queue_read_confirmed(&q, 7);
     CHECK(!voice_message_queue_has_pending_read(&q));
 
     /* Server now reports only 9 and 12 unread. */
@@ -152,6 +153,159 @@ static bool test_parse_unread_and_queue(void)
     CHECK(voice_message_parse_unread("{\"messages\":[]}", items, 8, &count, &unread) != 0);
     CHECK(voice_message_parse_unread("{\"unread_count\":1,\"messages\":[{\"x\":1}]}", items, 8,
                                      &count, &unread) != 0);
+    return true;
+}
+
+static bool test_http_body_helpers(void)
+{
+    CHECK(voice_message_http_body_fits(6143, 6144));
+    CHECK(!voice_message_http_body_fits(6144, 6144));
+    CHECK(voice_message_http_body_fits(9000, 65536));
+    CHECK(!voice_message_http_body_fits(70000, 65536));
+    CHECK(voice_message_http_body_fits(-1, 2048));
+    CHECK(!voice_message_http_body_fits(0, 0));
+
+    CHECK(voice_message_http_body_complete(9000, 9000));
+    CHECK(!voice_message_http_body_complete(6144, 9000));
+    CHECK(voice_message_http_body_complete(100, -1));
+    return true;
+}
+
+static size_t build_large_unread_json(char *buf, size_t cap, size_t messages)
+{
+    size_t len = (size_t)snprintf(buf, cap, "{\"unread_count\":%zu,\"messages\":[", messages);
+    for (size_t i = 0; i < messages; i++) {
+        if (len >= cap) {
+            return 0;
+        }
+        len += (size_t)snprintf(buf + len, cap - len,
+                                "%s{\"id\":%zu,\"from\":\"parent\",\"text\":\"",
+                                i == 0 ? "" : ",", i + 1u);
+        for (size_t j = 0; j < 500; j++) {
+            if (len + 3 >= cap) {
+                return 0;
+            }
+            memcpy(buf + len, "\xE7\x95\x99", 3); /* 留 */
+            len += 3;
+        }
+        len += (size_t)snprintf(buf + len, cap - len,
+                                "\",\"audio_url\":\"/api/audio/%zu\","
+                                "\"created_at\":17000000%02zu,\"read\":false}",
+                                i + 1u, i);
+    }
+    if (len + 3 >= cap) {
+        return 0;
+    }
+    memcpy(buf + len, "]}", 3);
+    len += 2;
+    return len;
+}
+
+static bool test_large_unread_json(void)
+{
+    char *json = malloc(16384);
+    CHECK(json != NULL);
+    size_t len = build_large_unread_json(json, 16384, 6);
+    CHECK(len > 6144 && len < 16384);
+
+    voice_message_item_t items[VOICE_MESSAGE_QUEUE_CAP];
+    size_t count = 0;
+    int32_t unread = 0;
+    CHECK(voice_message_parse_unread(json, items, 8, &count, &unread) == 0);
+    CHECK(count == 6 && unread == 6);
+
+    voice_message_queue_t q;
+    voice_message_queue_init(&q);
+    CHECK(voice_message_queue_apply_unread(&q, items, count, unread));
+    CHECK(q.count == 6 && q.unread_count == 6);
+    CHECK(q.items[0].id == 1 && q.items[5].id == 6);
+
+    /* A truncated body (as a fixed 6144 B buffer would produce) must fail. */
+    json[len - 2] = '\0';
+    CHECK(voice_message_parse_unread(json, items, 8, &count, &unread) != 0);
+    free(json);
+
+    char *big = malloc(65536);
+    CHECK(big != NULL);
+    len = build_large_unread_json(big, 65536, VOICE_MESSAGE_QUEUE_CAP);
+    CHECK(len > 45000 && len < 65536);
+    CHECK(voice_message_parse_unread(big, items, VOICE_MESSAGE_QUEUE_CAP, &count, &unread) == 0);
+    CHECK(count == VOICE_MESSAGE_QUEUE_CAP && unread == (int32_t)VOICE_MESSAGE_QUEUE_CAP);
+    CHECK(voice_message_queue_apply_unread(&q, items, count, unread));
+    CHECK(q.count == VOICE_MESSAGE_QUEUE_CAP && q.unread_count == 32);
+    free(big);
+    return true;
+}
+
+static bool test_queue_multi_pending_and_fallback(void)
+{
+    voice_message_item_t items[3];
+    for (int i = 0; i < 3; i++) {
+        memset(&items[i], 0, sizeof(items[i]));
+        items[i].id = 7 + i;
+    }
+    voice_message_queue_t q;
+    voice_message_queue_init(&q);
+    CHECK(voice_message_queue_apply_unread(&q, items, 3, 3));
+
+    /* Two played messages waiting for POST /read must both stay pending. */
+    CHECK(voice_message_queue_mark_read(&q, 7));
+    CHECK(voice_message_queue_mark_read(&q, 8));
+    CHECK(q.count == 1 && q.unread_count == 1);
+    int32_t id = 0;
+    CHECK(voice_message_queue_pending_read(&q, &id) && id == 7);
+
+    /* A stale poll still listing 7 and 8 must not re-queue either message. */
+    CHECK(!voice_message_queue_apply_unread(&q, items, 3, 3));
+    CHECK(q.count == 1 && q.items[0].id == 9 && q.unread_count == 1);
+
+    voice_message_queue_read_confirmed(&q, 7);
+    CHECK(voice_message_queue_pending_read(&q, &id) && id == 8);
+    voice_message_queue_read_confirmed(&q, 8);
+    CHECK(!voice_message_queue_has_pending_read(&q));
+    CHECK(!voice_message_queue_pending_read(&q, &id));
+
+    /* unread_count > 0 with an empty messages array falls back to zero. */
+    voice_message_queue_t empty;
+    voice_message_queue_init(&empty);
+    (void)voice_message_queue_apply_unread(&empty, items, 0, 5);
+    CHECK(empty.count == 0 && empty.unread_count == 0);
+    return true;
+}
+
+static bool test_record_command_ordering(void)
+{
+    bool stop = false;
+    CHECK(voice_message_record_command_resolve(false, false, &stop) ==
+          VOICE_MESSAGE_REC_CMD_NONE);
+    CHECK(!stop);
+    CHECK(voice_message_record_command_resolve(true, false, &stop) ==
+          VOICE_MESSAGE_REC_CMD_START);
+    CHECK(voice_message_record_command_resolve(false, true, &stop) ==
+          VOICE_MESSAGE_REC_CMD_STOP);
+    CHECK(voice_message_record_command_resolve(true, false, &stop) ==
+          VOICE_MESSAGE_REC_CMD_START);
+
+    /* Release arriving while the worker was busy: STOP + delayed START in the
+     * same batch must stop any active recording and never start a new one. */
+    stop = true;
+    CHECK(voice_message_record_command_resolve(true, true, &stop) ==
+          VOICE_MESSAGE_REC_CMD_STOP);
+    CHECK(!stop);
+
+    /* A latched release also cancels a START command processed alone. */
+    stop = true;
+    CHECK(voice_message_record_command_resolve(true, false, &stop) ==
+          VOICE_MESSAGE_REC_CMD_NONE);
+    CHECK(!stop);
+    CHECK(voice_message_record_command_resolve(true, false, &stop) ==
+          VOICE_MESSAGE_REC_CMD_START);
+
+    /* STOP then a later START (new long press) is allowed. */
+    CHECK(voice_message_record_command_resolve(false, true, &stop) ==
+          VOICE_MESSAGE_REC_CMD_STOP);
+    CHECK(voice_message_record_command_resolve(true, false, &stop) ==
+          VOICE_MESSAGE_REC_CMD_START);
     return true;
 }
 
@@ -360,6 +514,10 @@ int main(void)
         {"device_and_bind_helpers", test_device_and_bind_helpers},
         {"parse_register_bind", test_parse_register_bind},
         {"parse_unread_and_queue", test_parse_unread_and_queue},
+        {"http_body_helpers", test_http_body_helpers},
+        {"large_unread_json", test_large_unread_json},
+        {"queue_multi_pending_and_fallback", test_queue_multi_pending_and_fallback},
+        {"record_command_ordering", test_record_command_ordering},
         {"mp3_header_parser", test_mp3_header_parser},
         {"resampler", test_resampler},
         {"ogg_muxer", test_ogg_muxer},

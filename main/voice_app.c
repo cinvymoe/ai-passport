@@ -927,10 +927,8 @@ static void handle_button(const app_event_t *ev)
     (void)voice_message_get_status(&msg);
 
     if (ev->data.button == APP_BUTTON_OK_RELEASE) {
-        if (msg.recording) {
-            ESP_LOGI(TAG, "button OK release: stop recording");
-            voice_message_stop_recording();
-        }
+        ESP_LOGI(TAG, "button OK release: %s", msg.recording ? "stop recording" : "cancel pending start");
+        voice_message_stop_recording();
         return;
     }
 

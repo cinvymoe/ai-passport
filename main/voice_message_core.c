@@ -492,6 +492,25 @@ int voice_message_parse_unread(const char *json, voice_message_item_t *items, si
     return -1;
 }
 
+bool voice_message_http_body_fits(int64_t content_length, size_t buf_size)
+{
+    if (content_length < 0) {
+        return true; /* unknown length: caller grows/probes the body */
+    }
+    if (buf_size == 0u) {
+        return false;
+    }
+    return (uint64_t)content_length + 1u <= (uint64_t)buf_size;
+}
+
+bool voice_message_http_body_complete(size_t received, int64_t content_length)
+{
+    if (content_length < 0) {
+        return true;
+    }
+    return (int64_t)received == content_length;
+}
+
 /* ------------------------------------------------------------------ */
 /* Unread queue                                                       */
 /* ------------------------------------------------------------------ */
@@ -530,6 +549,16 @@ static void queue_sort(voice_message_item_t *items, size_t count)
     }
 }
 
+static bool queue_has_pending_id(const voice_message_queue_t *q, int32_t id)
+{
+    for (size_t i = 0; i < q->read_pending_count; i++) {
+        if (q->read_pending_ids[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool voice_message_queue_apply_unread(voice_message_queue_t *q,
                                       const voice_message_item_t *items, size_t count,
                                       int32_t unread_count)
@@ -539,10 +568,15 @@ bool voice_message_queue_apply_unread(voice_message_queue_t *q,
     }
     voice_message_queue_t next;
     memset(&next, 0, sizeof(next));
-    next.read_pending_id = q->read_pending_id;
+    next.read_pending_count = q->read_pending_count;
+    if (next.read_pending_count > VOICE_MESSAGE_QUEUE_CAP) {
+        next.read_pending_count = VOICE_MESSAGE_QUEUE_CAP;
+    }
+    memcpy(next.read_pending_ids, q->read_pending_ids,
+           next.read_pending_count * sizeof(next.read_pending_ids[0]));
 
     for (size_t i = 0; i < count && next.count < VOICE_MESSAGE_QUEUE_CAP; i++) {
-        if (items[i].id <= 0 || items[i].id == next.read_pending_id) {
+        if (items[i].id <= 0 || queue_has_pending_id(&next, items[i].id)) {
             continue;
         }
         bool dup = false;
@@ -559,11 +593,16 @@ bool voice_message_queue_apply_unread(voice_message_queue_t *q,
     queue_sort(next.items, next.count);
 
     int32_t unread = unread_count;
-    if (next.read_pending_id != 0 && unread > 0) {
+    for (size_t i = 0; i < next.read_pending_count && unread > 0; i++) {
         unread--;
     }
     if (unread < (int32_t)next.count) {
         unread = (int32_t)next.count;
+    }
+    if (next.count == 0u && unread > 0) {
+        /* The server contract returns every unread message; an empty list with
+         * a positive count cannot be replayed, so do not leave the UI stuck. */
+        unread = 0;
     }
     next.unread_count = unread;
 
@@ -610,17 +649,41 @@ bool voice_message_queue_mark_read(voice_message_queue_t *q, int32_t id)
             if (q->unread_count > 0) {
                 q->unread_count--;
             }
-            q->read_pending_id = id;
+            if (!queue_has_pending_id(q, id) && q->read_pending_count < VOICE_MESSAGE_QUEUE_CAP) {
+                q->read_pending_ids[q->read_pending_count++] = id;
+            }
             return true;
         }
     }
     return false;
 }
 
-void voice_message_queue_read_confirmed(voice_message_queue_t *q)
+bool voice_message_queue_pending_read(const voice_message_queue_t *q, int32_t *id)
 {
-    if (q != NULL) {
-        q->read_pending_id = 0;
+    if (q == NULL || id == NULL || q->read_pending_count == 0u) {
+        return false;
+    }
+    *id = q->read_pending_ids[0];
+    return true;
+}
+
+void voice_message_queue_read_confirmed(voice_message_queue_t *q, int32_t id)
+{
+    if (q == NULL) {
+        return;
+    }
+    if (id <= 0) {
+        q->read_pending_count = 0;
+        return;
+    }
+    for (size_t i = 0; i < q->read_pending_count; i++) {
+        if (q->read_pending_ids[i] == id) {
+            for (size_t j = i + 1; j < q->read_pending_count; j++) {
+                q->read_pending_ids[j - 1] = q->read_pending_ids[j];
+            }
+            q->read_pending_count--;
+            return;
+        }
     }
 }
 
@@ -631,7 +694,30 @@ int32_t voice_message_queue_unread(const voice_message_queue_t *q)
 
 bool voice_message_queue_has_pending_read(const voice_message_queue_t *q)
 {
-    return q != NULL && q->read_pending_id != 0;
+    return q != NULL && q->read_pending_count > 0u;
+}
+
+voice_message_rec_cmd_t voice_message_record_command_resolve(bool cmd_start, bool cmd_stop,
+                                                              bool *stop_requested)
+{
+    bool local_stop = false;
+    if (stop_requested == NULL) {
+        stop_requested = &local_stop;
+    }
+    if (cmd_stop) {
+        /* Release always wins over a start in the same batch: stop any active
+         * recording, and do not begin a new one from the delayed start. */
+        *stop_requested = false;
+        return VOICE_MESSAGE_REC_CMD_STOP;
+    }
+    if (cmd_start) {
+        if (*stop_requested) {
+            *stop_requested = false;
+            return VOICE_MESSAGE_REC_CMD_NONE;
+        }
+        return VOICE_MESSAGE_REC_CMD_START;
+    }
+    return VOICE_MESSAGE_REC_CMD_NONE;
 }
 
 /* ------------------------------------------------------------------ */
