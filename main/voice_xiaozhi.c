@@ -958,11 +958,11 @@ static void voice_xiaozhi_handle_stop_listening(void)
 
 static void voice_xiaozhi_handle_abort_speaking(void)
 {
+    turn_downlink_allowed_set(false);
     if (!s_chat_initialized || !s_chat_started) {
         emit_error_event(ESP_ERR_INVALID_STATE, "abort_speaking", "chat not started");
         return;
     }
-    turn_downlink_allowed_set(false);
     esp_err_t err = esp_xiaozhi_chat_send_abort_speaking(
         s_chat_hd, ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_UNKNOWN);
     if (err != ESP_OK) {
@@ -1375,6 +1375,7 @@ esp_err_t voice_xiaozhi_stop_listening(void)
 
 esp_err_t voice_xiaozhi_abort_speaking(void)
 {
+    turn_downlink_allowed_set(false);
     return enqueue_simple_command(VOICE_XIAOZHI_CMD_ABORT_SPEAKING);
 }
 

@@ -653,6 +653,51 @@ static bool test_volume(void)
     return true;
 }
 
+static bool test_listen_cancel(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    CHECK(reach_idle(&f));
+
+    /* UP in LISTENING cancels without changing volume. */
+    uint32_t actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_LISTENING);
+    CHECK(actions == (VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    actions = send_type(&f, VOICE_EVENT_UP_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 70);
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_SET_VOLUME) == 0);
+
+    /* DOWN in LISTENING also cancels, clears stale error, and keeps volume. */
+    actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_LISTENING);
+    snprintf(f.snap.error, sizeof(f.snap.error), "%s", "stale error");
+    actions = send_type(&f, VOICE_EVENT_DOWN_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 70);
+    CHECK(f.snap.error[0] == '\0');
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_SET_VOLUME) == 0);
+
+    /* Non-LISTENING states keep adjusting volume. */
+    actions = send_type(&f, VOICE_EVENT_UP_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 80);
+    CHECK(actions == (VOICE_ACTION_UPDATE_UI | VOICE_ACTION_SET_VOLUME));
+
+    /* A new OK after cancel starts a fresh listen with unchanged volume. */
+    actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_LISTENING);
+    CHECK(actions == (VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    actions = send_type(&f, VOICE_EVENT_DOWN_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 80);
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_SET_VOLUME) == 0);
+    return true;
+}
+
 static bool test_long_ok(void)
 {
     fixture_t f;
@@ -829,6 +874,7 @@ int main(void)
         {"ok_click", test_ok_click},
         {"tts_and_playback", test_tts_and_playback},
         {"volume", test_volume},
+        {"listen_cancel", test_listen_cancel},
         {"long_ok", test_long_ok},
         {"battery_and_error", test_battery_and_error},
         {"invalid_inputs", test_invalid_inputs},
