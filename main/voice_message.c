@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_audio_dec.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_mp3_dec.h"
@@ -110,6 +111,14 @@ static voice_message_record_t s_rec;
 static int64_t now_ms(void)
 {
     return esp_timer_get_time() / 1000;
+}
+
+static void log_play_heap(const char *what)
+{
+    ESP_LOGI(TAG, "%s: free=%lu min=%lu largest=%lu", what,
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 static void emit_event(voice_message_event_t ev, const char *detail)
@@ -651,7 +660,15 @@ static bool send_pcm_chunks(const int16_t *pcm, size_t count)
         if (chunk > VOICE_MESSAGE_PLAY_CHUNK_SAMPLES) {
             chunk = VOICE_MESSAGE_PLAY_CHUNK_SAMPLES;
         }
-        if (voice_audio_play_pcm(pcm + sent, chunk, 2000u) != ESP_OK) {
+        const esp_err_t err = voice_audio_play_pcm(pcm + sent, chunk);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "PCM send failed: %s sample=%u/%u free=%lu min=%lu largest=%lu",
+                     esp_err_to_name(err), (unsigned)sent, (unsigned)count,
+                     (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned long)heap_caps_get_minimum_free_size(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned long)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             return false;
         }
         sent += chunk;
@@ -774,7 +791,16 @@ static int decode_and_play_frame(void *dec, const uint8_t *frame_data,
     esp_audio_err_t derr = esp_mp3_dec_decode(dec, &raw, &out, &info);
     if (derr == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH && out.needed_size > *pcm_cap_ptr) {
         uint8_t *grown = (uint8_t *)realloc(*pcm_out_ptr, out.needed_size);
-        if (grown == NULL) return -1;
+        if (grown == NULL) {
+            ESP_LOGE(TAG, "PCM buffer grow failed: needed=%u free=%lu min=%lu largest=%lu",
+                     (unsigned)out.needed_size,
+                     (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned long)heap_caps_get_minimum_free_size(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned long)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            return -1;
+        }
         *pcm_out_ptr = grown;
         *pcm_cap_ptr = out.needed_size;
         memset(&out, 0, sizeof(out));
@@ -822,6 +848,13 @@ static int decode_and_play_frame(void *dec, const uint8_t *frame_data,
             *resampled_ptr =
                 (int16_t *)malloc(VOICE_MESSAGE_PLAY_RESAMPLE_SAMPLES * sizeof(int16_t));
             if (*resampled_ptr == NULL) {
+                ESP_LOGE(TAG, "PCM resample allocation failed: free=%lu min=%lu largest=%lu",
+                         (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
+                                                                MALLOC_CAP_8BIT),
+                         (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL |
+                                                                        MALLOC_CAP_8BIT),
+                         (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL |
+                                                                         MALLOC_CAP_8BIT));
                 return -1;
             }
         }
@@ -877,20 +910,32 @@ static void do_play_message(int32_t id)
      * with ret 10 after a fragmented heap. */
     if (esp_mp3_dec_open(NULL, 0, &dec) != ESP_AUDIO_ERR_OK || dec == NULL) {
         ESP_LOGE(TAG, "mp3 decoder open failed");
+        log_play_heap("mp3 decoder open failed");
         goto cleanup;
     }
     if (!warm_up_mp3_decoder(dec)) {
         ESP_LOGE(TAG, "mp3 decoder warmup failed");
+        log_play_heap("mp3 decoder warmup failed");
         goto cleanup;
     }
-    ESP_LOGI(TAG, "mp3 decoder ready (heap free=%lu)", (unsigned long)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "mp3 decoder ready (heap free=%lu min=%lu largest=%lu)",
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     pcm_out = (uint8_t *)malloc(pcm_cap);
     http_in = (uint8_t *)malloc(VOICE_MESSAGE_PLAY_INPUT_CAP);
     if (http_in == NULL || pcm_out == NULL) {
-        ESP_LOGE(TAG, "playback buffer allocation failed");
+        ESP_LOGE(TAG, "playback buffer allocation failed: pcm_out=%s http_in=%s free=%lu min=%lu largest=%lu",
+                 pcm_out ? "ok" : "null", http_in ? "ok" : "null",
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_minimum_free_size(
+                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_largest_free_block(
+                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         goto cleanup;
     }
+    log_play_heap("playback buffers allocated");
 
     memset(&config, 0, sizeof(config));
     config.url = url;
@@ -901,15 +946,19 @@ static void do_play_message(int32_t id)
     client = esp_http_client_init(&config);
     if (client == NULL) {
         ESP_LOGE(TAG, "http client init failed");
+        log_play_heap("http client init failed");
         goto cleanup;
     }
     snprintf(header, sizeof(header), "Bearer %s", s_token);
     esp_http_client_set_header(client, "Authorization", header);
     if (esp_http_client_open(client, 0) != ESP_OK) {
         ESP_LOGW(TAG, "audio download open failed for message %ld", (long)id);
+        log_play_heap("audio download open failed");
         goto cleanup;
     }
     if (esp_http_client_fetch_headers(client) < 0) {
+        ESP_LOGW(TAG, "audio download headers failed for message %ld", (long)id);
+        log_play_heap("audio download headers failed");
         goto cleanup;
     }
     status = esp_http_client_get_status_code(client);
@@ -919,9 +968,11 @@ static void do_play_message(int32_t id)
     }
     if (status != 200) {
         ESP_LOGW(TAG, "audio download http %d for message %ld", status, (long)id);
+        log_play_heap("audio download http error");
         goto cleanup;
     }
 
+    log_play_heap("PCM stream starting");
     voice_audio_stream_begin();
     stream_started = true;
     size_t in_len = 0;
@@ -976,8 +1027,16 @@ static void do_play_message(int32_t id)
     }
 
     if (read_failed || play_failed || !any_pcm) {
-        ESP_LOGW(TAG, "audio decode failed for message %ld (bytes=%lu, pcm=%d)",
-                 (long)id, (unsigned long)total_bytes, any_pcm ? 1 : 0);
+        ESP_LOGW(TAG,
+                 "audio decode failed for message %ld (bytes=%lu, pcm=%d, read=%d, play=%d) "
+                 "free=%lu min=%lu largest=%lu",
+                 (long)id, (unsigned long)total_bytes, any_pcm ? 1 : 0, read_failed ? 1 : 0,
+                 play_failed ? 1 : 0,
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_minimum_free_size(
+                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_largest_free_block(
+                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         goto cleanup;
     }
 

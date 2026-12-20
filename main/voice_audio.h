@@ -73,12 +73,13 @@ esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample
 /*
  * Streaming PCM playback for parent-message TTS. The samples must already be
  * in the fixed playback format (mono 16-bit at voice_audio_get_playback_rate()).
- * play_pcm blocks up to timeout_ms for queue space and returns ESP_ERR_TIMEOUT
- * when the queue stays full. Call stream_begin() before the first chunk and
- * stream_end() after the last chunk (or on failure) so PLAYBACK_DONE is only
- * emitted once the whole stream has drained.
+ * play_pcm writes synchronously in small DMA-friendly chunks without creating
+ * the Opus playback task, so it does not need a 24 KB task stack while HTTP/MP3
+ * buffers are live. Call stream_begin() before the first chunk and stream_end()
+ * after the last chunk (or on failure). Fails with ESP_ERR_INVALID_STATE after
+ * an abort, so callers must stop the message stream when cancellation occurs.
  */
-esp_err_t voice_audio_play_pcm(const int16_t *samples, size_t count, uint32_t timeout_ms);
+esp_err_t voice_audio_play_pcm(const int16_t *samples, size_t count);
 void voice_audio_stream_begin(void);
 void voice_audio_stream_end(void);
 uint32_t voice_audio_get_playback_rate(void);
