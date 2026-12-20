@@ -120,6 +120,10 @@ run_static_checks() {
         tests/test_voice_net_parse.c main/voice_net_parse.c \
         -o "${test_dir}/test_voice_net_parse"
     "${test_dir}/test_voice_net_parse"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_message_core.c main/voice_message_core.c \
+        -o "${test_dir}/test_voice_message_core"
+    "${test_dir}/test_voice_message_core"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"

@@ -10,6 +10,7 @@ extern "C" {
 typedef enum {
     VOICE_INPUT_EV_OK_CLICK = 0,
     VOICE_INPUT_EV_OK_LONG,
+    VOICE_INPUT_EV_OK_RELEASE,
     VOICE_INPUT_EV_UP_CLICK,
     VOICE_INPUT_EV_DOWN_CLICK,
 } voice_input_event_t;

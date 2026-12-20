@@ -35,6 +35,9 @@ typedef enum {
     APP_EVENT_BATTERY,
     APP_EVENT_ERROR,
     APP_EVENT_TEXT,
+    APP_EVENT_MSG_UPDATE,
+    APP_EVENT_MSG_PLAY_DONE,
+    APP_EVENT_MSG_UPLOAD_DONE,
 } app_event_type_t;
 
 typedef enum {
@@ -42,6 +45,7 @@ typedef enum {
     APP_BUTTON_DOWN_CLICK,
     APP_BUTTON_OK_CLICK,
     APP_BUTTON_OK_LONG,
+    APP_BUTTON_OK_RELEASE,
 } app_button_action_t;
 
 typedef enum {
@@ -99,6 +103,10 @@ typedef struct {
             app_text_role_t role;
             char text[APP_EVENT_TEXT_MAX];
         } text;
+        struct {
+            bool ok;
+            char error[APP_EVENT_ERROR_MAX];
+        } msg_upload;
     } data;
 } app_event_t;
 

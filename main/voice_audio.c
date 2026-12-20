@@ -46,8 +46,12 @@ typedef struct {
     uint32_t sample_rate;
     uint32_t timestamp_ms;
     uint32_t generation;
+    uint32_t kind; /* 0 = Opus, 1 = PCM16 mono at the fixed playback rate */
     uint8_t data[];
 } voice_audio_packet_t;
+
+#define VOICE_AUDIO_PACKET_OPUS 0u
+#define VOICE_AUDIO_PACKET_PCM  1u
 
 static voice_audio_config_t s_cfg;
 static bool s_initialized;
@@ -86,6 +90,7 @@ static volatile bool s_listen_running;
 static volatile bool s_listen_resources_busy;
 static volatile bool s_listen_stop_requested;
 static volatile bool s_play_active;
+static volatile bool s_stream_active;
 static volatile uint32_t s_play_generation;
 
 static voice_audio_stats_t s_stats;
@@ -491,6 +496,20 @@ static void playback_task(void *arg)
             if (s_play_generation != generation) {
                 continue;
             }
+            if (current->kind == VOICE_AUDIO_PACKET_PCM) {
+                size_t remaining = current->len - current_offset;
+                size_t written = voice_audio_ring_write(&s_ring, current->data + current_offset,
+                                                        remaining);
+                current_offset += written;
+                if (current_offset >= current->len) {
+                    free(current);
+                    current = NULL;
+                    current_offset = 0;
+                } else if (written == 0u) {
+                    vTaskDelay(1);
+                }
+                continue;
+            }
             if (open_decoder() != ESP_OK) {
                 stats_add(&s_stats.play_decode_errors);
                 if (!error_reported) {
@@ -580,6 +599,11 @@ static void playback_task(void *arg)
                 }
             }
             if (interrupted) {
+                continue;
+            }
+
+            if (s_stream_active) {
+                /* A streamed TTS download may pause between PCM chunks. */
                 continue;
             }
 
@@ -722,6 +746,7 @@ static void cleanup_partial(void)
     s_ring_storage = NULL;
     memset(&s_ring, 0, sizeof(s_ring));
     s_play_active = false;
+    s_stream_active = false;
     s_listen_running = false;
     s_listen_resources_busy = false;
     s_listen_stop_requested = false;
@@ -746,6 +771,7 @@ esp_err_t voice_audio_init(const voice_audio_config_t *cfg)
     s_listen_resources_busy = false;
     s_listen_stop_requested = false;
     s_play_active = false;
+    s_stream_active = false;
     s_play_generation = 0u;
     s_enc = NULL;
     s_dec = NULL;
@@ -866,6 +892,7 @@ esp_err_t voice_audio_deinit(void)
     portENTER_CRITICAL(&s_state_mux);
     s_play_generation++;
     s_play_active = false;
+    s_stream_active = false;
     portEXIT_CRITICAL(&s_state_mux);
     voice_audio_packet_t *pkt = NULL;
     while (s_play_queue && xQueueReceive(s_play_queue, &pkt, 0) == pdTRUE) {
@@ -1205,6 +1232,7 @@ esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample
     pkt->len = (uint32_t)len;
     pkt->sample_rate = sample_rate;
     pkt->timestamp_ms = timestamp_ms;
+    pkt->kind = VOICE_AUDIO_PACKET_OPUS;
     portENTER_CRITICAL(&s_state_mux);
     pkt->generation = s_play_generation;
     portEXIT_CRITICAL(&s_state_mux);
@@ -1250,6 +1278,90 @@ esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample
     return ESP_OK;
 }
 
+esp_err_t voice_audio_play_pcm(const int16_t *samples, size_t count, uint32_t timeout_ms)
+{
+    if (!s_initialized || s_deinitializing || !s_play_queue) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!samples || count == 0u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (count > (SIZE_MAX - sizeof(voice_audio_packet_t)) / sizeof(int16_t)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t len = count * sizeof(int16_t);
+    voice_audio_packet_t *pkt = malloc(sizeof(*pkt) + len);
+    if (!pkt) {
+        stats_add(&s_stats.play_dropped);
+        return ESP_ERR_NO_MEM;
+    }
+    pkt->len = (uint32_t)len;
+    pkt->sample_rate = s_playback_rate;
+    pkt->timestamp_ms = 0u;
+    pkt->kind = VOICE_AUDIO_PACKET_PCM;
+    portENTER_CRITICAL(&s_state_mux);
+    pkt->generation = s_play_generation;
+    portEXIT_CRITICAL(&s_state_mux);
+    memcpy(pkt->data, samples, len);
+
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    for (;;) {
+        if (xSemaphoreTake(s_play_lock, pdMS_TO_TICKS(VOICE_AUDIO_PLAY_LOCK_TIMEOUT_MS)) != pdTRUE) {
+            stats_add(&s_stats.play_dropped);
+            free(pkt);
+            return ESP_ERR_TIMEOUT;
+        }
+        if (!s_initialized || s_deinitializing) {
+            xSemaphoreGive(s_play_lock);
+            free(pkt);
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (s_playback_task == NULL) {
+            while (xSemaphoreTake(s_playback_exited_sem, 0) == pdTRUE) {
+            }
+            if (xTaskCreate(playback_task, "va_playback", VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES,
+                            NULL, VOICE_AUDIO_PLAYBACK_TASK_PRIORITY, &s_playback_task) != pdPASS) {
+                s_playback_task = NULL;
+                xSemaphoreGive(s_play_lock);
+                stats_add(&s_stats.play_dropped);
+                free(pkt);
+                return ESP_ERR_NO_MEM;
+            }
+        }
+        bool queued = (xQueueSend(s_play_queue, &pkt, 0) == pdTRUE);
+        xSemaphoreGive(s_play_lock);
+        if (queued) {
+            stats_add(&s_stats.play_queued);
+            return ESP_OK;
+        }
+        if (timeout_ms == 0u || (int32_t)(deadline - xTaskGetTickCount()) <= 0) {
+            stats_add(&s_stats.play_dropped);
+            free(pkt);
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+void voice_audio_stream_begin(void)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    s_stream_active = true;
+    portEXIT_CRITICAL(&s_state_mux);
+}
+
+void voice_audio_stream_end(void)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    s_stream_active = false;
+    portEXIT_CRITICAL(&s_state_mux);
+}
+
+uint32_t voice_audio_get_playback_rate(void)
+{
+    return s_initialized ? s_playback_rate : 0u;
+}
+
 void voice_audio_abort_playback(void)
 {
     if (!s_initialized || !s_play_queue) {
@@ -1258,6 +1370,7 @@ void voice_audio_abort_playback(void)
     portENTER_CRITICAL(&s_state_mux);
     s_play_generation++;
     s_play_active = false;
+    s_stream_active = false;
     portEXIT_CRITICAL(&s_state_mux);
     stats_add(&s_stats.play_aborts);
 

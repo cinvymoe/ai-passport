@@ -21,6 +21,7 @@
 #include "voice_audio.h"
 #include "voice_battery.h"
 #include "voice_input.h"
+#include "voice_message.h"
 #include "voice_net.h"
 #include "voice_state.h"
 #include "voice_ui.h"
@@ -171,6 +172,9 @@ static void post_errorf(const char *fmt, ...)
 static bool audio_send_opus(const uint8_t *data, size_t len, uint32_t timestamp_ms, void *ctx)
 {
     (void)ctx;
+    if (voice_message_capture_opus(data, len, timestamp_ms)) {
+        return true;
+    }
     if (!s_xiaozhi_ready) {
         return false;
     }
@@ -189,11 +193,38 @@ static void input_cb(voice_input_event_t ev, void *ctx)
     case VOICE_INPUT_EV_OK_LONG:
         out.data.button = APP_BUTTON_OK_LONG;
         break;
+    case VOICE_INPUT_EV_OK_RELEASE:
+        out.data.button = APP_BUTTON_OK_RELEASE;
+        break;
     case VOICE_INPUT_EV_UP_CLICK:
         out.data.button = APP_BUTTON_UP_CLICK;
         break;
     case VOICE_INPUT_EV_DOWN_CLICK:
         out.data.button = APP_BUTTON_DOWN_CLICK;
+        break;
+    default:
+        return;
+    }
+    (void)post_event(&out);
+}
+
+static void msg_cb(voice_message_event_t ev, const char *detail, void *ctx)
+{
+    (void)ctx;
+    app_event_t out = {0};
+    switch (ev) {
+    case VOICE_MESSAGE_EV_UPDATE:
+        out.type = APP_EVENT_MSG_UPDATE;
+        break;
+    case VOICE_MESSAGE_EV_PLAY_DONE:
+        out.type = APP_EVENT_MSG_PLAY_DONE;
+        break;
+    case VOICE_MESSAGE_EV_UPLOAD_DONE:
+        out.type = APP_EVENT_MSG_UPLOAD_DONE;
+        out.data.msg_upload.ok = (detail == NULL);
+        if (detail != NULL) {
+            copy_text(out.data.msg_upload.error, sizeof(out.data.msg_upload.error), detail);
+        }
         break;
     default:
         return;
@@ -439,6 +470,32 @@ static void refresh_ui(void)
         model.activation_remaining_s = s_snap.activation_remaining_s;
     } else if (s_snap.state == VOICE_STATE_ERROR) {
         copy_text(model.detail, sizeof(model.detail), s_snap.error);
+    }
+
+    if (s_snap.state == VOICE_STATE_IDLE) {
+        voice_message_status_t msg = {0};
+        if (voice_message_get_status(&msg)) {
+            copy_text(model.bind_code, sizeof(model.bind_code), msg.bind_code);
+            copy_text(model.qr_uri, sizeof(model.qr_uri), msg.qr_uri);
+            model.parent_count = msg.parent_count;
+            model.unread_count = msg.unread_count;
+            if (msg.recording) {
+                model.screen = VOICE_UI_SCREEN_RECORDING;
+            } else if (msg.upload_failed) {
+                model.screen = VOICE_UI_SCREEN_MSG_ERROR;
+                copy_text(model.detail, sizeof(model.detail), msg.error);
+            } else if (msg.playing) {
+                model.screen = VOICE_UI_SCREEN_PLAYING;
+            } else if (msg.uploading) {
+                model.screen = VOICE_UI_SCREEN_SENDING;
+            } else if (msg.bound_notice) {
+                model.screen = VOICE_UI_SCREEN_BOUND;
+            } else if (!msg.bound && msg.bind_code[0] != '\0') {
+                model.screen = VOICE_UI_SCREEN_BIND;
+            } else if (msg.unread_count > 0) {
+                model.screen = VOICE_UI_SCREEN_UNREAD;
+            }
+        }
     }
 
     voice_ui_apply(&model);
@@ -726,6 +783,25 @@ static void execute_actions(uint32_t actions)
         }
     }
 
+    if (actions & VOICE_ACTION_PLAY_MESSAGE) {
+        if (ensure_audio_ready() == ESP_OK) {
+            voice_message_replay_latest();
+        } else {
+            ESP_LOGW(TAG, "audio init failed for message playback");
+        }
+    }
+
+    if (actions & VOICE_ACTION_START_RECORDING) {
+        if (ensure_audio_ready() == ESP_OK) {
+            esp_err_t err = voice_message_start_recording();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "start recording failed: %s", esp_err_to_name(err));
+            }
+        } else {
+            ESP_LOGW(TAG, "audio init failed for recording");
+        }
+    }
+
     if (actions & VOICE_ACTION_STOP_LISTEN) {
         s_listen_pending = false;
         if (s_xiaozhi_ready && voice_xiaozhi_is_audio_channel_open()) {
@@ -837,6 +913,7 @@ static void dispatch_state_event(const voice_state_event_t *sev)
         } else {
             s_thinking_anchor_ms = 0;
         }
+        voice_message_set_idle(s_snap.state == VOICE_STATE_IDLE);
     }
 
     execute_actions(actions);
@@ -858,12 +935,36 @@ static void handle_boot_done(const app_event_t *ev)
 static void handle_button(const app_event_t *ev)
 {
     voice_state_event_t sev = {0};
+    voice_message_status_t msg = {0};
+    (void)voice_message_get_status(&msg);
+
+    if (ev->data.button == APP_BUTTON_OK_RELEASE) {
+        ESP_LOGI(TAG, "button OK release: %s", msg.recording ? "stop recording" : "cancel pending start");
+        voice_message_stop_recording();
+        return;
+    }
+
     switch (ev->data.button) {
     case APP_BUTTON_OK_CLICK:
+        if (s_snap.state == VOICE_STATE_IDLE) {
+            if (msg.recording || msg.uploading || msg.playing) {
+                return;
+            }
+            if (msg.upload_failed) {
+                ESP_LOGI(TAG, "button OK: retry upload");
+                voice_message_retry_upload();
+                return;
+            }
+            sev.has_unread = voice_message_has_unread();
+        }
         sev.type = VOICE_EVENT_OK_CLICK;
         ESP_LOGI(TAG, "button OK");
         break;
     case APP_BUTTON_OK_LONG:
+        if (s_snap.state == VOICE_STATE_IDLE &&
+            (msg.recording || msg.uploading || msg.playing)) {
+            return;
+        }
         sev.type = VOICE_EVENT_LONG_OK;
         ESP_LOGI(TAG, "button OK long");
         break;
@@ -887,9 +988,11 @@ static void handle_wifi_state(const app_event_t *ev)
     switch (ev->data.wifi_state) {
     case APP_WIFI_CONNECTING:
         sev.data.wifi_state = VOICE_WIFI_CONNECTING;
+        voice_message_set_wifi_connected(false);
         break;
     case APP_WIFI_CONNECTED: {
         sev.data.wifi_state = VOICE_WIFI_CONNECTED;
+        voice_message_set_wifi_connected(true);
         char ip[32] = {0};
         if (voice_net_get_ip(ip, sizeof(ip)) == ESP_OK) {
             ESP_LOGI(TAG, "wifi connected ip=%s", ip);
@@ -911,6 +1014,7 @@ static void handle_wifi_state(const app_event_t *ev)
         break;
     case APP_WIFI_ERROR:
         sev.data.wifi_state = VOICE_WIFI_ERROR;
+        voice_message_set_wifi_connected(false);
         s_accept_downlink = false;
         s_listen_pending = false;
         s_tts_stop_pending = false;
@@ -1216,6 +1320,28 @@ static void handle_app_event(const app_event_t *ev)
     case APP_EVENT_ERROR:
         handle_app_error(ev);
         break;
+    case APP_EVENT_MSG_UPDATE: {
+        voice_message_status_t msg = {0};
+        if (voice_message_get_status(&msg) && s_snap.state == VOICE_STATE_IDLE &&
+            msg.unread_count > 0 && !msg.playing && !msg.uploading &&
+            !msg.recording && !msg.upload_failed) {
+            (void)ensure_audio_ready();
+        }
+        refresh_ui();
+        break;
+    }
+    case APP_EVENT_MSG_PLAY_DONE:
+        refresh_ui();
+        break;
+    case APP_EVENT_MSG_UPLOAD_DONE:
+        if (ev->data.msg_upload.ok) {
+            ESP_LOGI(TAG, "message upload ok");
+        } else {
+            ESP_LOGW(TAG, "message upload failed: %s",
+                     ev->data.msg_upload.error[0] != '\0' ? ev->data.msg_upload.error : "unknown");
+        }
+        refresh_ui();
+        break;
     default:
         break;
     }
@@ -1374,6 +1500,19 @@ esp_err_t voice_app_start(void)
     }
     ESP_LOGI(TAG, "net ready");
     log_stage_heap("net");
+
+    {
+        voice_message_config_t mcfg = {0};
+        mcfg.on_event = msg_cb;
+        mcfg.ctx = NULL;
+        err = voice_message_init(&mcfg);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "message init failed: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "message ready");
+    }
+    log_stage_heap("message");
 
     err = voice_input_init(input_cb, NULL);
     if (err != ESP_OK) {

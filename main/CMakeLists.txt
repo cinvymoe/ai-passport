@@ -12,9 +12,11 @@ idf_component_register(
          "voice_provisioning.c"
          "voice_input.c"
          "voice_battery.c"
+         "voice_message.c"
+         "voice_message_core.c"
          "voice_lvgl_assert.c"
     INCLUDE_DIRS "."
-    REQUIRES bsp esp_event esp_hw_support esp_http_server esp_netif esp_timer esp_wifi lwip nvs_flash
+    REQUIRES bsp esp_event esp_hw_support esp_http_client esp_http_server esp_netif esp_timer esp_wifi lwip nvs_flash
 )
 
 target_sources(${COMPONENT_LIB} PRIVATE
