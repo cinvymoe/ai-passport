@@ -101,8 +101,6 @@ static int64_t s_next_play_retry_ms;
 static int64_t s_next_remind_ms;
 static bool s_was_online;
 
-static char s_http_buf[VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE];
-static voice_message_item_t s_poll_items[VOICE_MESSAGE_QUEUE_CAP];
 static voice_message_status_t s_status;
 
 /* Recording state shared with the audio capture callback (protected by s_rec_mux). */
@@ -124,6 +122,16 @@ static void log_play_heap(const char *what)
              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+static char *http_small_buf_alloc(void)
+{
+    char *buf = (char *)heap_caps_malloc(VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE,
+                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        ESP_LOGW(TAG, "small HTTP response buffer allocation failed");
+    }
+    return buf;
 }
 
 static void emit_event(voice_message_event_t ev, const char *detail)
@@ -489,12 +497,20 @@ static void do_register(void)
     snprintf(body, sizeof(body), "{\"device_id\":\"%s\",\"name\":\"橙小伴\"}", s_device_id);
     char token[VOICE_MESSAGE_TOKEN_MAX];
     char id[VOICE_MESSAGE_DEVICE_ID_LEN + 1u];
+    char *resp = http_small_buf_alloc();
+    if (resp == NULL) {
+        s_next_retry_ms = now_ms() + VOICE_MESSAGE_RETRY_PERIOD_MS;
+        return;
+    }
     int status = 0;
     const esp_err_t err = http_json_request(true, "/api/device/register", body, false,
-                                            s_http_buf, sizeof(s_http_buf), &status);
-    if (err == ESP_OK && (status == 200 || status == 201) &&
-        voice_message_parse_register(s_http_buf, token, sizeof(token), id, sizeof(id)) == 0 &&
-        token[0] != '\0') {
+                                            resp, VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE, &status);
+    const bool registered = err == ESP_OK && (status == 200 || status == 201) &&
+                            voice_message_parse_register(resp, token, sizeof(token),
+                                                         id, sizeof(id)) == 0 &&
+                            token[0] != '\0';
+    free(resp);
+    if (registered) {
         strlcpy(s_token, token, sizeof(s_token));
         s_registered = true;
         nvs_save_str(VOICE_MESSAGE_NVS_KEY_TOKEN, s_token);
@@ -508,17 +524,26 @@ static void do_register(void)
 
 static void do_request_bind_code(void)
 {
+    char *resp = http_small_buf_alloc();
+    if (resp == NULL) {
+        s_next_bind_code_ms = now_ms() + VOICE_MESSAGE_RETRY_PERIOD_MS;
+        return;
+    }
     int status = 0;
     const esp_err_t err = http_json_request(true, "/api/device/bind-code", NULL, true,
-                                            s_http_buf, sizeof(s_http_buf), &status);
+                                            resp, VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE, &status);
     if (status == 401) {
+        free(resp);
         handle_unauthorized();
         return;
     }
     char code[VOICE_MESSAGE_BIND_CODE_LEN + 1u];
     int32_t expires_in = 0;
-    if (err == ESP_OK && status == 200 &&
-        voice_message_parse_bind_code(s_http_buf, code, sizeof(code), &expires_in) == 0) {
+    const bool issued = err == ESP_OK && status == 200 &&
+                        voice_message_parse_bind_code(resp, code, sizeof(code),
+                                                      &expires_in) == 0;
+    free(resp);
+    if (issued) {
         const int64_t now = now_ms();
         if (expires_in <= 0 || expires_in > (int32_t)VOICE_MESSAGE_BIND_TTL_S) {
             expires_in = (int32_t)VOICE_MESSAGE_BIND_TTL_S;
@@ -537,10 +562,18 @@ static void do_request_bind_code(void)
 
 static void do_poll_bind_status(void)
 {
+    char *resp = http_small_buf_alloc();
+    if (resp == NULL) {
+        s_next_bind_poll_ms = now_ms() +
+            (s_bound ? VOICE_MESSAGE_BOUND_STATUS_REFRESH_MS
+                     : VOICE_MESSAGE_BIND_POLL_PERIOD_MS);
+        return;
+    }
     int status = 0;
     const esp_err_t err = http_json_request(false, "/api/device/bind-status", NULL, true,
-                                            s_http_buf, sizeof(s_http_buf), &status);
+                                            resp, VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE, &status);
     if (status == 401) {
+        free(resp);
         handle_unauthorized();
         return;
     }
@@ -548,11 +581,14 @@ static void do_poll_bind_status(void)
     s_next_bind_poll_ms = now + (s_bound ? VOICE_MESSAGE_BOUND_STATUS_REFRESH_MS
                                          : VOICE_MESSAGE_BIND_POLL_PERIOD_MS);
     if (err != ESP_OK || status != 200) {
+        free(resp);
         return;
     }
     bool bound = false;
     int32_t parent_count = 0;
-    if (voice_message_parse_bind_status(s_http_buf, &bound, &parent_count) != 0) {
+    const int parse_rc = voice_message_parse_bind_status(resp, &bound, &parent_count);
+    free(resp);
+    if (parse_rc != 0) {
         return;
     }
     if (bound) {
@@ -611,12 +647,20 @@ static void do_poll_messages(void)
         return;
     }
     const size_t body_len = strlen(body);
+    voice_message_item_t *items = (voice_message_item_t *)heap_caps_malloc(
+        sizeof(*items) * VOICE_MESSAGE_QUEUE_CAP, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (items == NULL) {
+        ESP_LOGW(TAG, "unread item buffer allocation failed");
+        free(body);
+        return;
+    }
     size_t count = 0;
     int32_t unread = 0;
-    const int parse_rc = voice_message_parse_unread(body, s_poll_items, VOICE_MESSAGE_QUEUE_CAP,
+    const int parse_rc = voice_message_parse_unread(body, items, VOICE_MESSAGE_QUEUE_CAP,
                                                    &count, &unread);
     free(body);
     if (parse_rc != 0) {
+        free(items);
         ESP_LOGW(TAG, "unread response parse failed (%u bytes)", (unsigned)body_len);
         return;
     }
@@ -624,7 +668,9 @@ static void do_poll_messages(void)
         ESP_LOGW(TAG, "unread_count %ld without messages; ignoring count", (long)unread);
         unread = 0;
     }
-    if (voice_message_queue_apply_unread(&s_queue, s_poll_items, count, unread)) {
+    const bool changed = voice_message_queue_apply_unread(&s_queue, items, count, unread);
+    free(items);
+    if (changed) {
         voice_message_play_retry_reset(&s_play_retry);
         s_next_play_retry_ms = 0;
         ESP_LOGI(TAG, "unread updated: %ld (queued %u)",
@@ -641,14 +687,22 @@ static void do_confirm_pending_read(void)
     }
     char path[VOICE_MESSAGE_URL_MAX];
     if (!voice_message_format_read_path(id, path, sizeof(path))) return;
+    char *resp = http_small_buf_alloc();
+    if (resp == NULL) {
+        s_next_read_retry_ms = now_ms() + VOICE_MESSAGE_RETRY_PERIOD_MS;
+        return;
+    }
     int status = 0;
     const esp_err_t err = http_json_request(true, path, NULL, true,
-                                            s_http_buf, sizeof(s_http_buf), &status);
+                                            resp, VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE, &status);
     if (status == 401) {
+        free(resp);
         handle_unauthorized();
         return;
     }
-    if (err == ESP_OK && (status == 200 || status == 204)) {
+    const bool confirmed = err == ESP_OK && (status == 200 || status == 204);
+    free(resp);
+    if (confirmed) {
         voice_message_queue_read_confirmed(&s_queue, id);
         s_next_read_retry_ms = 0;
         notify_update();
@@ -1079,16 +1133,23 @@ cleanup:
         if (voice_message_queue_mark_read(&s_queue, id)) {
             char read_path[VOICE_MESSAGE_URL_MAX];
             if (voice_message_format_read_path(id, read_path, sizeof(read_path))) {
-                int read_status = 0;
-                const esp_err_t rerr = http_json_request(true, read_path, NULL, true,
-                                                         s_http_buf, sizeof(s_http_buf),
-                                                         &read_status);
-                if (read_status == 401) {
-                    handle_unauthorized();
-                } else if (rerr == ESP_OK && (read_status == 200 || read_status == 204)) {
-                    voice_message_queue_read_confirmed(&s_queue, id);
-                } else {
+                char *resp = http_small_buf_alloc();
+                if (resp == NULL) {
                     s_next_read_retry_ms = now_ms() + VOICE_MESSAGE_RETRY_PERIOD_MS;
+                } else {
+                    int read_status = 0;
+                    const esp_err_t rerr = http_json_request(true, read_path, NULL, true,
+                                                             resp,
+                                                             VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE,
+                                                             &read_status);
+                    free(resp);
+                    if (read_status == 401) {
+                        handle_unauthorized();
+                    } else if (rerr == ESP_OK && (read_status == 200 || read_status == 204)) {
+                        voice_message_queue_read_confirmed(&s_queue, id);
+                    } else {
+                        s_next_read_retry_ms = now_ms() + VOICE_MESSAGE_RETRY_PERIOD_MS;
+                    }
                 }
             }
         }
@@ -1161,9 +1222,15 @@ static bool upload_recording(void)
                 if (header_len >= 0) {
                     status = esp_http_client_get_status_code(client);
                     if (status == 200 || status == 201) {
-                        (void)http_read_body(client, s_http_buf, sizeof(s_http_buf), header_len);
-                        int32_t upload_id = 0;
-                        (void)voice_message_parse_upload(s_http_buf, &upload_id);
+                        char *resp = http_small_buf_alloc();
+                        if (resp != NULL) {
+                            (void)http_read_body(client, resp,
+                                                 VOICE_MESSAGE_HTTP_SMALL_BUF_SIZE,
+                                                 header_len);
+                            int32_t upload_id = 0;
+                            (void)voice_message_parse_upload(resp, &upload_id);
+                            free(resp);
+                        }
                         ok = true;
                     }
                 }

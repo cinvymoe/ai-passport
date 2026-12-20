@@ -242,7 +242,11 @@ static bool s_anim_running;
 static uint32_t s_anim_phase;
 static bool s_initialized;
 static voice_ui_screen_t s_current_screen;
+static voice_ui_screen_t s_regular_page_screen;
 static voice_ui_screen_t s_message_page_screen;
+static uint32_t s_fixed_ui_heap_used;
+static uint32_t s_active_page_heap_used;
+static bool s_idle_heap_logged;
 static int s_shown_battery = -2;
 static int s_shown_volume = -1;
 static int s_shown_wifi = -1;
@@ -549,6 +553,27 @@ static const char *message_screen_name(voice_ui_screen_t screen)
     }
 }
 
+static bool screen_is_boot(voice_ui_screen_t screen)
+{
+    return screen == VOICE_UI_SCREEN_BOOT || screen == VOICE_UI_SCREEN_CONNECTING;
+}
+
+static const char *regular_screen_name(voice_ui_screen_t screen)
+{
+    switch (screen) {
+    case VOICE_UI_SCREEN_BOOT:
+    case VOICE_UI_SCREEN_CONNECTING: return "boot";
+    case VOICE_UI_SCREEN_PROVISIONING: return "provisioning";
+    case VOICE_UI_SCREEN_ACTIVATING: return "activating";
+    case VOICE_UI_SCREEN_IDLE: return "idle";
+    case VOICE_UI_SCREEN_LISTENING: return "listening";
+    case VOICE_UI_SCREEN_THINKING: return "thinking";
+    case VOICE_UI_SCREEN_SPEAKING: return "speaking";
+    case VOICE_UI_SCREEN_ERROR: return "error";
+    default: return "unknown";
+    }
+}
+
 static void clear_ui_pointers(void)
 {
     s_root = NULL;
@@ -605,6 +630,10 @@ static void clear_ui_pointers(void)
     s_msg_error_detail = NULL;
     s_shown_qr_uri[0] = '\0';
     s_message_page_screen = (voice_ui_screen_t)-1;
+    s_regular_page_screen = (voice_ui_screen_t)-1;
+    s_fixed_ui_heap_used = 0;
+    s_active_page_heap_used = 0;
+    s_idle_heap_logged = false;
     s_anim_timer = NULL;
 }
 
@@ -1201,8 +1230,196 @@ static bool create_message_page_locked(voice_ui_screen_t screen)
     return true;
 }
 
+static void destroy_regular_pages_locked(void)
+{
+    const voice_ui_screen_t created_screen = s_regular_page_screen;
+    bool existed = false;
+
+    if (s_listen_cancel_tab != NULL) {
+        lv_obj_delete(s_listen_cancel_tab);
+        s_listen_cancel_tab = NULL;
+        existed = true;
+    }
+    if (s_page_boot != NULL) {
+        lv_obj_delete(s_page_boot);
+        s_page_boot = NULL;
+        existed = true;
+    }
+    if (s_page_prov != NULL) {
+        lv_obj_delete(s_page_prov);
+        s_page_prov = NULL;
+        existed = true;
+    }
+    if (s_page_act != NULL) {
+        lv_obj_delete(s_page_act);
+        s_page_act = NULL;
+        existed = true;
+    }
+    if (s_page_idle != NULL) {
+        lv_obj_delete(s_page_idle);
+        s_page_idle = NULL;
+        existed = true;
+    }
+    if (s_page_listen != NULL) {
+        lv_obj_delete(s_page_listen);
+        s_page_listen = NULL;
+        existed = true;
+    }
+    if (s_page_think != NULL) {
+        lv_obj_delete(s_page_think);
+        s_page_think = NULL;
+        existed = true;
+    }
+    if (s_page_speak != NULL) {
+        lv_obj_delete(s_page_speak);
+        s_page_speak = NULL;
+        existed = true;
+    }
+    if (s_page_error != NULL) {
+        lv_obj_delete(s_page_error);
+        s_page_error = NULL;
+        existed = true;
+    }
+
+    s_boot_bar = NULL;
+    s_boot_status = NULL;
+    s_boot_detail = NULL;
+    s_prov_hint = NULL;
+    s_prov_ssid = NULL;
+    s_prov_pass_caption = NULL;
+    s_prov_pass = NULL;
+    s_prov_url_caption = NULL;
+    s_prov_url = NULL;
+    s_act_hint = NULL;
+    s_act_code = NULL;
+    s_act_countdown = NULL;
+    s_idle_detail = NULL;
+    s_listen_ring = NULL;
+    s_think_dots[0] = NULL;
+    s_think_dots[1] = NULL;
+    s_think_dots[2] = NULL;
+    s_speak_ring = NULL;
+    s_error_detail = NULL;
+    s_regular_page_screen = (voice_ui_screen_t)-1;
+    s_active_page_heap_used = 0;
+
+    if (existed) {
+        ESP_LOGI(TAG, "state page destroyed: %s free=%lu min=%lu largest=%lu",
+                 regular_screen_name(created_screen),
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+}
+
+static bool regular_page_matches(voice_ui_screen_t screen)
+{
+    if (s_regular_page_screen == screen) {
+        return page_for_screen(screen) != NULL;
+    }
+    return screen_is_boot(screen) && screen_is_boot(s_regular_page_screen) &&
+           s_page_boot != NULL;
+}
+
+static bool regular_page_complete(voice_ui_screen_t screen)
+{
+    switch (screen) {
+    case VOICE_UI_SCREEN_BOOT:
+    case VOICE_UI_SCREEN_CONNECTING:
+        return s_page_boot != NULL && s_boot_bar != NULL &&
+               s_boot_status != NULL && s_boot_detail != NULL;
+    case VOICE_UI_SCREEN_PROVISIONING:
+        return s_page_prov != NULL && s_prov_hint != NULL && s_prov_ssid != NULL &&
+               s_prov_pass_caption != NULL && s_prov_pass != NULL &&
+               s_prov_url_caption != NULL && s_prov_url != NULL;
+    case VOICE_UI_SCREEN_ACTIVATING:
+        return s_page_act != NULL && s_act_hint != NULL && s_act_code != NULL &&
+               s_act_countdown != NULL;
+    case VOICE_UI_SCREEN_IDLE:
+        return s_page_idle != NULL && s_idle_detail != NULL;
+    case VOICE_UI_SCREEN_LISTENING:
+        return s_page_listen != NULL && s_listen_ring != NULL &&
+               s_listen_cancel_tab != NULL;
+    case VOICE_UI_SCREEN_THINKING:
+        return s_page_think != NULL && s_think_dots[0] != NULL &&
+               s_think_dots[1] != NULL && s_think_dots[2] != NULL;
+    case VOICE_UI_SCREEN_SPEAKING:
+        return s_page_speak != NULL && s_speak_ring != NULL;
+    case VOICE_UI_SCREEN_ERROR:
+        return s_page_error != NULL && s_error_detail != NULL;
+    default:
+        return false;
+    }
+}
+
+static void create_regular_page(voice_ui_screen_t screen)
+{
+    switch (screen) {
+    case VOICE_UI_SCREEN_BOOT:
+    case VOICE_UI_SCREEN_CONNECTING:
+        create_boot_page();
+        break;
+    case VOICE_UI_SCREEN_PROVISIONING:
+        create_provisioning_page();
+        break;
+    case VOICE_UI_SCREEN_ACTIVATING:
+        create_activating_page();
+        break;
+    case VOICE_UI_SCREEN_IDLE:
+        create_idle_page();
+        break;
+    case VOICE_UI_SCREEN_LISTENING:
+        create_voice_page(&s_page_listen, &s_listen_ring, UI_COLOR_AMBER,
+                          VOICE_TXT_LISTEN_TITLE, UI_COLOR_AMBER,
+                          VOICE_TXT_LISTEN_HINT, UI_COLOR_TEXT, &voice_font_16);
+        create_listen_cancel_tab();
+        break;
+    case VOICE_UI_SCREEN_THINKING:
+        create_thinking_page();
+        break;
+    case VOICE_UI_SCREEN_SPEAKING:
+        create_voice_page(&s_page_speak, &s_speak_ring, UI_COLOR_CYAN,
+                          VOICE_TXT_SPEAK_TITLE, UI_COLOR_CYAN,
+                          VOICE_TXT_SPEAK_HINT, UI_COLOR_MUTED, &voice_font_16);
+        break;
+    case VOICE_UI_SCREEN_ERROR:
+        create_error_page();
+        break;
+    default:
+        break;
+    }
+}
+
+static bool prepare_regular_page_locked(voice_ui_screen_t screen)
+{
+    if (regular_page_matches(screen)) {
+        return true;
+    }
+    destroy_regular_pages_locked();
+    s_regular_page_screen = screen;
+    const uint32_t heap_before = esp_get_free_heap_size();
+    create_regular_page(screen);
+    if (!regular_page_complete(screen)) {
+        ESP_LOGW(TAG, "state page allocation failed: %s", regular_screen_name(screen));
+        destroy_regular_pages_locked();
+        return false;
+    }
+    lv_obj_t *page = page_for_screen(screen);
+    const uint32_t heap_after = esp_get_free_heap_size();
+    s_active_page_heap_used = heap_before > heap_after ? heap_before - heap_after : 0;
+    set_hidden(page, false);
+    ESP_LOGI(TAG, "state page created: %s heap_used=%lu free=%lu min=%lu largest=%lu",
+             regular_screen_name(screen),
+             (unsigned long)s_active_page_heap_used,
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return true;
+}
+
 static esp_err_t create_ui_locked(void)
 {
+    const uint32_t fixed_heap_before = esp_get_free_heap_size();
     lv_obj_t *root = lv_screen_active();
     if (root == NULL) return ESP_ERR_INVALID_STATE;
 
@@ -1219,34 +1436,10 @@ static esp_err_t create_ui_locked(void)
 
     create_header();
     create_volume_bar();
-    create_boot_page();
-    create_provisioning_page();
-    create_activating_page();
-    create_idle_page();
-    create_voice_page(&s_page_listen, &s_listen_ring, UI_COLOR_AMBER,
-                      VOICE_TXT_LISTEN_TITLE, UI_COLOR_AMBER,
-                      VOICE_TXT_LISTEN_HINT, UI_COLOR_TEXT, &voice_font_16);
-    create_thinking_page();
-    create_voice_page(&s_page_speak, &s_speak_ring, UI_COLOR_CYAN,
-                      VOICE_TXT_SPEAK_TITLE, UI_COLOR_CYAN,
-                      VOICE_TXT_SPEAK_HINT, UI_COLOR_MUTED, &voice_font_16);
-    create_error_page();
-    create_listen_cancel_tab();
 
     if (s_status_label == NULL || s_status_dot == NULL ||
         s_batt_pct == NULL || s_batt_body == NULL || s_batt_nub == NULL || s_batt_fill == NULL ||
-        s_vol_fill == NULL || s_vol_value == NULL ||
-        s_page_boot == NULL || s_page_prov == NULL || s_page_act == NULL || s_page_idle == NULL ||
-        s_page_listen == NULL || s_page_think == NULL || s_page_speak == NULL || s_page_error == NULL ||
-        s_boot_bar == NULL || s_boot_status == NULL || s_boot_detail == NULL ||
-        s_prov_hint == NULL || s_prov_ssid == NULL || s_prov_pass_caption == NULL ||
-        s_prov_pass == NULL ||
-        s_prov_url_caption == NULL || s_prov_url == NULL ||
-        s_act_hint == NULL || s_act_code == NULL || s_act_countdown == NULL ||
-        s_idle_detail == NULL || s_listen_ring == NULL || s_speak_ring == NULL ||
-        s_listen_cancel_tab == NULL ||
-        s_error_detail == NULL ||
-        s_think_dots[0] == NULL || s_think_dots[1] == NULL || s_think_dots[2] == NULL) {
+        s_vol_fill == NULL || s_vol_value == NULL) {
         ESP_LOGE(TAG, "UI object allocation failed");
         lv_obj_clean(root);
         clear_ui_pointers();
@@ -1264,7 +1457,14 @@ static esp_err_t create_ui_locked(void)
     s_anim_running = false;
     s_anim_phase = 0;
     s_current_screen = (voice_ui_screen_t)-1;
+    s_regular_page_screen = (voice_ui_screen_t)-1;
     s_message_page_screen = (voice_ui_screen_t)-1;
+    const uint32_t fixed_heap_after = esp_get_free_heap_size();
+    s_fixed_ui_heap_used = fixed_heap_before > fixed_heap_after
+                               ? fixed_heap_before - fixed_heap_after
+                               : 0;
+    s_active_page_heap_used = 0;
+    s_idle_heap_logged = false;
     s_shown_battery = -2;
     s_shown_volume = -1;
     s_shown_wifi = -1;
@@ -1285,32 +1485,33 @@ static void apply_model_locked(const voice_ui_model_t *model)
     char clean[104];
 
     if (screen != s_current_screen) {
-        destroy_message_pages_locked();
-        if (screen_is_message(screen) && !create_message_page_locked(screen)) {
-            ESP_LOGW(TAG, "message page unavailable: %s; using idle",
-                     message_screen_name(screen));
-            screen = VOICE_UI_SCREEN_IDLE;
+        if (screen_is_message(screen)) {
+            destroy_regular_pages_locked();
+            destroy_message_pages_locked();
+            if (!create_message_page_locked(screen)) {
+                ESP_LOGW(TAG, "message page unavailable: %s; using idle",
+                         message_screen_name(screen));
+                screen = VOICE_UI_SCREEN_IDLE;
+                destroy_message_pages_locked();
+                if (!prepare_regular_page_locked(screen)) {
+                    screen = VOICE_UI_SCREEN_BOOT;
+                    (void)prepare_regular_page_locked(screen);
+                }
+            }
+        } else {
+            destroy_message_pages_locked();
+            if (!prepare_regular_page_locked(screen)) {
+                ESP_LOGW(TAG, "state page unavailable: %s; using idle",
+                         regular_screen_name(screen));
+                screen = VOICE_UI_SCREEN_IDLE;
+                if (!prepare_regular_page_locked(screen)) {
+                    screen = VOICE_UI_SCREEN_BOOT;
+                    (void)prepare_regular_page_locked(screen);
+                }
+            }
         }
         s_current_screen = screen;
         s_anim_phase = 0;
-        lv_obj_t *active_page = page_for_screen(screen);
-        set_hidden(s_page_boot, active_page != s_page_boot);
-        set_hidden(s_page_prov, active_page != s_page_prov);
-        set_hidden(s_page_act, active_page != s_page_act);
-        set_hidden(s_page_idle, active_page != s_page_idle);
-        set_hidden(s_page_listen, active_page != s_page_listen);
-        set_hidden(s_page_think, active_page != s_page_think);
-        set_hidden(s_page_speak, active_page != s_page_speak);
-        set_hidden(s_page_error, active_page != s_page_error);
-        set_hidden(s_listen_cancel_tab, active_page != s_page_listen);
-        set_hidden(s_page_bind, active_page != s_page_bind);
-        set_hidden(s_page_bound, active_page != s_page_bound);
-        set_hidden(s_page_unread, active_page != s_page_unread);
-        set_hidden(s_page_recording, active_page != s_page_recording);
-        set_hidden(s_page_playing, active_page != s_page_playing);
-        set_hidden(s_page_sending, active_page != s_page_sending);
-        set_hidden(s_page_msg_error, active_page != s_page_msg_error);
-
         if (s_boot_bar != NULL) lv_bar_set_value(s_boot_bar, 0, LV_ANIM_OFF);
         if (s_listen_ring != NULL) lv_obj_set_style_border_opa(s_listen_ring, LV_OPA_COVER, 0);
         if (s_speak_ring != NULL) lv_obj_set_style_border_opa(s_speak_ring, LV_OPA_COVER, 0);
@@ -1324,6 +1525,11 @@ static void apply_model_locked(const voice_ui_model_t *model)
             }
         }
     }
+    lv_obj_t *active_page = page_for_screen(screen);
+    const bool page_ready = active_page != NULL;
+    if (s_listen_cancel_tab != NULL) {
+        set_hidden(s_listen_cancel_tab, screen != VOICE_UI_SCREEN_LISTENING);
+    }
 
     copy_field(raw, sizeof(raw), model->status, sizeof(model->status));
     sanitize_text(&voice_font_14, raw, clean, sizeof(clean));
@@ -1331,9 +1537,20 @@ static void apply_model_locked(const voice_ui_model_t *model)
     update_wifi_dot(model->wifi_connected);
     update_battery(model->battery_soc);
     update_volume(model->volume);
-    set_animation(screen_is_animated(screen));
+    set_animation(page_ready && screen_is_animated(screen));
 
-    switch (screen) {
+    if (page_ready && screen == VOICE_UI_SCREEN_IDLE && !s_idle_heap_logged) {
+        s_idle_heap_logged = true;
+        ESP_LOGI(TAG, "voice UI idle: heap used %lu (fixed %lu, page %lu), free=%lu min=%lu largest=%lu",
+                 (unsigned long)(s_fixed_ui_heap_used + s_active_page_heap_used),
+                 (unsigned long)s_fixed_ui_heap_used,
+                 (unsigned long)s_active_page_heap_used,
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+
+    if (page_ready) switch (screen) {
     case VOICE_UI_SCREEN_BOOT:
     case VOICE_UI_SCREEN_CONNECTING:
         copy_field(raw, sizeof(raw), model->status, sizeof(model->status));
