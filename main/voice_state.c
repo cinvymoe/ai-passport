@@ -277,6 +277,10 @@ void voice_state_handle(voice_state_t *state,
         switch (*state) {
         case VOICE_STATE_IDLE:
             clear_error(snap);
+            if (ev->has_unread) {
+                add_action(actions, VOICE_ACTION_PLAY_MESSAGE | VOICE_ACTION_UPDATE_UI);
+                break;
+            }
             set_state(state, snap, VOICE_STATE_LISTENING);
             add_action(actions, VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI);
             break;
@@ -333,13 +337,19 @@ void voice_state_handle(voice_state_t *state,
     }
 
     case VOICE_EVENT_LONG_OK: {
+        if (*state == VOICE_STATE_IDLE) {
+            clear_error(snap);
+            add_action(actions, VOICE_ACTION_START_RECORDING | VOICE_ACTION_UPDATE_UI);
+            break;
+        }
+        /* During a chat turn long OK is ignored. */
+        if (*state == VOICE_STATE_LISTENING || *state == VOICE_STATE_THINKING ||
+            *state == VOICE_STATE_SPEAKING) {
+            break;
+        }
         bool had_session = snap->session_connected ||
                            *state == VOICE_STATE_CONNECTING ||
                            *state == VOICE_STATE_ACTIVATING ||
-                           *state == VOICE_STATE_IDLE ||
-                           *state == VOICE_STATE_LISTENING ||
-                           *state == VOICE_STATE_THINKING ||
-                           *state == VOICE_STATE_SPEAKING ||
                            *state == VOICE_STATE_ERROR;
         snap->session_connected = false;
         snap->wifi_connected = false;

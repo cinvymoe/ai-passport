@@ -32,6 +32,8 @@ static void button_cb(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
             out = VOICE_INPUT_EV_OK_CLICK;
         } else if (ev == BSP_BTN_LONG) {
             out = VOICE_INPUT_EV_OK_LONG;
+        } else if (ev == BSP_BTN_RELEASE) {
+            out = VOICE_INPUT_EV_OK_RELEASE;
         } else {
             return;
         }

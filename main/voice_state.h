@@ -70,6 +70,8 @@ typedef enum {
 
 typedef struct {
     voice_state_event_type_t type;
+    /* True when the device has unread parent messages (OK_CLICK in IDLE). */
+    bool has_unread;
     union {
         struct {
             bool has_wifi_credentials;
@@ -133,7 +135,11 @@ typedef enum {
     /* Volume changed (UP/DOWN click); integration calls voice_audio_set_volume(). */
     VOICE_ACTION_SET_VOLUME = 1u << 11,
     /* UP/DOWN in LISTENING cancelled the current turn without changing volume. */
-    VOICE_ACTION_CANCEL_LISTEN = 1u << 12,
+    VOICE_ACTION_CANCEL_LISTEN = 1u << 14,
+    /* Standby OK click with unread parent messages: replay the latest unread. */
+    VOICE_ACTION_PLAY_MESSAGE = 1u << 12,
+    /* Standby long OK: start a child voice reply recording. */
+    VOICE_ACTION_START_RECORDING = 1u << 13,
 } voice_action_t;
 
 /*

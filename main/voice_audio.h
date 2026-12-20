@@ -70,6 +70,19 @@ esp_err_t voice_audio_stop_listen(void);
 esp_err_t voice_audio_play_opus(const uint8_t *data, size_t len, uint32_t sample_rate,
                                 uint32_t timestamp_ms);
 
+/*
+ * Streaming PCM playback for parent-message TTS. The samples must already be
+ * in the fixed playback format (mono 16-bit at voice_audio_get_playback_rate()).
+ * play_pcm blocks up to timeout_ms for queue space and returns ESP_ERR_TIMEOUT
+ * when the queue stays full. Call stream_begin() before the first chunk and
+ * stream_end() after the last chunk (or on failure) so PLAYBACK_DONE is only
+ * emitted once the whole stream has drained.
+ */
+esp_err_t voice_audio_play_pcm(const int16_t *samples, size_t count, uint32_t timeout_ms);
+void voice_audio_stream_begin(void);
+void voice_audio_stream_end(void);
+uint32_t voice_audio_get_playback_rate(void);
+
 /* Drops queued and in-flight playback without blocking; suppresses PLAYBACK_DONE. */
 void voice_audio_abort_playback(void);
 
