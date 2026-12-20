@@ -19,10 +19,12 @@ extern "C" {
 #define VOICE_AUDIO_DMA_MARGIN_MS         80u
 /*
  * C3 soft-float Opus has runtime SILK VLAs: the encode path reached
- * silk_NSQ_c with 21,024 B already used and still needed ~1.6 KB more.
- * Keep explicit headroom above that peak; playback decode uses less.
+ * silk_NSQ_c with 21,024 B already used and still needed ~1.6 KB more,
+ * and field capture HWM shows ~24 KB used.  Keep ~2 KB headroom while
+ * still fitting the 26,624 B largest block seen after reconnect
+ * fragmentation; playback decode uses less.
  */
-#define VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES   28672u
+#define VOICE_AUDIO_CAPTURE_TASK_STACK_BYTES   26112u
 #define VOICE_AUDIO_PLAYBACK_TASK_STACK_BYTES  24576u
 
 /* Pure helpers kept free of ESP-IDF headers so host tests can cover them. */
