@@ -50,6 +50,7 @@ typedef struct {
     void *payload;
     size_t payload_len;
     uint32_t timestamp_ms;
+    TaskHandle_t notify_task;
 } voice_xiaozhi_msg_t;
 
 static voice_xiaozhi_event_cb_t s_on_event;
@@ -57,9 +58,11 @@ static void *s_event_ctx;
 
 static QueueHandle_t s_cmd_queue;
 static SemaphoreHandle_t s_init_sem;
-static SemaphoreHandle_t s_deinit_sem;
 static TaskHandle_t s_task;
 static volatile bool s_task_running;
+static portMUX_TYPE s_api_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_api_closing;
+static uint32_t s_api_users;
 
 static volatile bool s_audio_channel_open;
 static volatile uint32_t s_session_generation;
@@ -72,6 +75,7 @@ static esp_event_handler_instance_t s_event_instance;
 static bool s_event_registered;
 static esp_err_t s_init_result;
 static esp_err_t s_deinit_result;
+static void voice_xiaozhi_reap_resources(void);
 
 static esp_xiaozhi_chat_info_t s_info;
 static bool s_info_valid;
@@ -195,9 +199,30 @@ static void emit_activation_done(bool ok, esp_err_t code, const char *text)
     emit_event(&event);
 }
 
+static bool api_queue_acquire(void)
+{
+    bool acquired = false;
+    portENTER_CRITICAL(&s_api_mux);
+    if (!s_api_closing && s_cmd_queue != NULL) {
+        s_api_users++;
+        acquired = true;
+    }
+    portEXIT_CRITICAL(&s_api_mux);
+    return acquired;
+}
+
+static void api_queue_release(void)
+{
+    portENTER_CRITICAL(&s_api_mux);
+    if (s_api_users > 0u) {
+        s_api_users--;
+    }
+    portEXIT_CRITICAL(&s_api_mux);
+}
+
 static bool enqueue_event(const voice_xiaozhi_event_t *event, const uint8_t *audio, size_t audio_len)
 {
-    if (s_cmd_queue == NULL || event == NULL) {
+    if (event == NULL) {
         return false;
     }
     voice_xiaozhi_msg_t *msg = calloc(1, sizeof(*msg));
@@ -227,7 +252,15 @@ static bool enqueue_event(const voice_xiaozhi_event_t *event, const uint8_t *aud
         msg->event.len = audio_len;
     }
 
-    if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
+    if (!api_queue_acquire()) {
+        free(msg->payload);
+        free(msg);
+        return false;
+    }
+    QueueHandle_t queue = s_cmd_queue;
+    BaseType_t sent = xQueueSend(queue, &msg, 0);
+    api_queue_release();
+    if (sent != pdTRUE) {
         free(msg->payload);
         free(msg);
         return false;
@@ -792,13 +825,6 @@ static bool voice_xiaozhi_process_command(voice_xiaozhi_msg_t *msg)
         s_init_result = voice_xiaozhi_do_init();
         xSemaphoreGive(s_init_sem);
         return true;
-    case VOICE_XIAOZHI_CMD_DEINIT:
-        s_deinit_result = voice_xiaozhi_do_deinit();
-        if (s_deinit_result == ESP_OK) {
-            s_task_running = false;
-        }
-        xSemaphoreGive(s_deinit_sem);
-        return s_deinit_result == ESP_OK;
     case VOICE_XIAOZHI_CMD_REQUEST_INFO:
         voice_xiaozhi_handle_request_info();
         return true;
@@ -845,7 +871,26 @@ static void voice_xiaozhi_task(void *arg)
         voice_xiaozhi_msg_t *msg = NULL;
         if (xQueueReceive(s_cmd_queue, &msg, pdMS_TO_TICKS(50)) == pdTRUE && msg != NULL) {
             bool keep_running = true;
-            if (msg->cmd == VOICE_XIAOZHI_CMD_EVENT) {
+            TaskHandle_t deinit_waiter = NULL;
+            if (msg->cmd == VOICE_XIAOZHI_CMD_DEINIT) {
+                deinit_waiter = msg->notify_task;
+                s_deinit_result = voice_xiaozhi_do_deinit();
+                if (s_deinit_result == ESP_OK) {
+                    /*
+                     * Stop accepting queue users, drain pending messages and
+                     * delete the queue from this task before it exits. The
+                     * deinit caller is notified only after all of this, so it
+                     * must never delete resources while this task can still
+                     * call xQueueReceive().
+                     */
+                    portENTER_CRITICAL(&s_api_mux);
+                    s_api_closing = true;
+                    portEXIT_CRITICAL(&s_api_mux);
+                    voice_xiaozhi_reap_resources();
+                    s_task_running = false;
+                    keep_running = false;
+                }
+            } else if (msg->cmd == VOICE_XIAOZHI_CMD_EVENT) {
                 if (msg->has_event) {
                     uint32_t current = session_generation_current();
                     if (msg->generation != current) {
@@ -876,7 +921,13 @@ static void voice_xiaozhi_task(void *arg)
             free(msg->payload);
             free(msg);
             if (!keep_running) {
+                if (deinit_waiter != NULL) {
+                    xTaskNotifyGive(deinit_waiter);
+                }
                 break;
+            }
+            if (deinit_waiter != NULL) {
+                xTaskNotifyGive(deinit_waiter);
             }
         }
         if (s_activation_poll_active) {
@@ -889,6 +940,19 @@ static void voice_xiaozhi_task(void *arg)
 
 static void voice_xiaozhi_reap_resources(void)
 {
+    portENTER_CRITICAL(&s_api_mux);
+    s_api_closing = true;
+    portEXIT_CRITICAL(&s_api_mux);
+    for (;;) {
+        portENTER_CRITICAL(&s_api_mux);
+        uint32_t users = s_api_users;
+        portEXIT_CRITICAL(&s_api_mux);
+        if (users == 0u) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+
     if (s_cmd_queue != NULL) {
         voice_xiaozhi_msg_t *pending = NULL;
         while (xQueueReceive(s_cmd_queue, &pending, 0) == pdTRUE) {
@@ -904,18 +968,17 @@ static void voice_xiaozhi_reap_resources(void)
         vSemaphoreDelete(s_init_sem);
         s_init_sem = NULL;
     }
-    if (s_deinit_sem != NULL) {
-        vSemaphoreDelete(s_deinit_sem);
-        s_deinit_sem = NULL;
-    }
     s_task = NULL;
     s_on_event = NULL;
     s_event_ctx = NULL;
+    portENTER_CRITICAL(&s_api_mux);
+    s_api_users = 0u;
+    portEXIT_CRITICAL(&s_api_mux);
 }
 
 static bool voice_xiaozhi_ready(void)
 {
-    return s_task_running && s_cmd_queue != NULL;
+    return s_task_running && !s_api_closing && s_cmd_queue != NULL;
 }
 
 static esp_err_t enqueue_simple_command(voice_xiaozhi_cmd_t cmd)
@@ -928,7 +991,14 @@ static esp_err_t enqueue_simple_command(voice_xiaozhi_cmd_t cmd)
         return ESP_ERR_NO_MEM;
     }
     msg->cmd = cmd;
-    if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
+    if (!api_queue_acquire()) {
+        free(msg);
+        return ESP_ERR_INVALID_STATE;
+    }
+    QueueHandle_t queue = s_cmd_queue;
+    BaseType_t sent = xQueueSend(queue, &msg, 0);
+    api_queue_release();
+    if (sent != pdTRUE) {
         free(msg);
         return ESP_ERR_TIMEOUT;
     }
@@ -943,7 +1013,7 @@ esp_err_t voice_xiaozhi_init(const voice_xiaozhi_config_t *cfg)
     if (s_task_running) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_cmd_queue != NULL || s_init_sem != NULL || s_deinit_sem != NULL) {
+    if (s_cmd_queue != NULL || s_init_sem != NULL) {
         voice_xiaozhi_reap_resources();
     }
 
@@ -967,11 +1037,14 @@ esp_err_t voice_xiaozhi_init(const voice_xiaozhi_config_t *cfg)
 
     s_cmd_queue = xQueueCreate(VOICE_XIAOZHI_CMD_QUEUE_DEPTH, sizeof(voice_xiaozhi_msg_t *));
     s_init_sem = xSemaphoreCreateBinary();
-    s_deinit_sem = xSemaphoreCreateBinary();
-    if (s_cmd_queue == NULL || s_init_sem == NULL || s_deinit_sem == NULL) {
+    if (s_cmd_queue == NULL || s_init_sem == NULL) {
         voice_xiaozhi_reap_resources();
         return ESP_ERR_NO_MEM;
     }
+    portENTER_CRITICAL(&s_api_mux);
+    s_api_closing = false;
+    s_api_users = 0u;
+    portEXIT_CRITICAL(&s_api_mux);
 
     uint32_t stack_size = cfg->task_stack_size != 0 ? cfg->task_stack_size : VOICE_XIAOZHI_DEFAULT_TASK_STACK;
     if (stack_size < 4096) {
@@ -1006,6 +1079,10 @@ esp_err_t voice_xiaozhi_init(const voice_xiaozhi_config_t *cfg)
 
     if (xSemaphoreTake(s_init_sem, pdMS_TO_TICKS(VOICE_XIAOZHI_INIT_TIMEOUT_MS)) != pdTRUE) {
         ESP_LOGE(TAG, "init timed out");
+        esp_err_t deinit_err = voice_xiaozhi_deinit();
+        if (deinit_err != ESP_OK) {
+            ESP_LOGW(TAG, "cleanup after init timeout failed: %s", esp_err_to_name(deinit_err));
+        }
         return ESP_ERR_TIMEOUT;
     }
 
@@ -1022,17 +1099,17 @@ esp_err_t voice_xiaozhi_init(const voice_xiaozhi_config_t *cfg)
 esp_err_t voice_xiaozhi_deinit(void)
 {
     if (!s_task_running) {
-        if (s_cmd_queue != NULL || s_init_sem != NULL || s_deinit_sem != NULL) {
+        if (s_cmd_queue != NULL || s_init_sem != NULL) {
             voice_xiaozhi_reap_resources();
         }
         return ESP_OK;
     }
-    if (s_cmd_queue == NULL || s_deinit_sem == NULL) {
+    if (s_cmd_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    while (xSemaphoreTake(s_deinit_sem, 0) == pdTRUE) {
-    }
+    TaskHandle_t waiter = xTaskGetCurrentTaskHandle();
+    (void)ulTaskNotifyTake(pdTRUE, 0);
     s_deinit_result = ESP_FAIL;
 
     voice_xiaozhi_msg_t *msg = calloc(1, sizeof(*msg));
@@ -1040,17 +1117,25 @@ esp_err_t voice_xiaozhi_deinit(void)
         return ESP_ERR_NO_MEM;
     }
     msg->cmd = VOICE_XIAOZHI_CMD_DEINIT;
-    if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
+    msg->notify_task = waiter;
+    if (!api_queue_acquire()) {
+        free(msg);
+        return ESP_ERR_INVALID_STATE;
+    }
+    QueueHandle_t queue = s_cmd_queue;
+    BaseType_t sent = xQueueSend(queue, &msg, 0);
+    api_queue_release();
+    if (sent != pdTRUE) {
         free(msg);
         return ESP_ERR_TIMEOUT;
     }
-    if (xSemaphoreTake(s_deinit_sem, pdMS_TO_TICKS(VOICE_XIAOZHI_DEINIT_TIMEOUT_MS)) != pdTRUE) {
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(VOICE_XIAOZHI_DEINIT_TIMEOUT_MS)) == 0) {
+        ESP_LOGE(TAG, "deinit timed out");
         return ESP_ERR_TIMEOUT;
     }
     if (s_deinit_result != ESP_OK) {
         return s_deinit_result;
     }
-    voice_xiaozhi_reap_resources();
     return ESP_OK;
 }
 
@@ -1127,7 +1212,15 @@ esp_err_t voice_xiaozhi_send_opus(const uint8_t *data, size_t len, uint32_t time
     msg->timestamp_ms = timestamp_ms;
     msg->generation = session_generation_current();
 
-    if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
+    if (!api_queue_acquire()) {
+        free(copy);
+        free(msg);
+        return ESP_ERR_INVALID_STATE;
+    }
+    QueueHandle_t queue = s_cmd_queue;
+    BaseType_t sent = xQueueSend(queue, &msg, 0);
+    api_queue_release();
+    if (sent != pdTRUE) {
         free(copy);
         free(msg);
         return ESP_ERR_TIMEOUT;
