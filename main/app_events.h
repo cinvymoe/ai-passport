@@ -35,6 +35,7 @@ typedef enum {
     APP_EVENT_BATTERY,
     APP_EVENT_ERROR,
     APP_EVENT_TEXT,
+    APP_EVENT_STT_REJECTED,
 } app_event_type_t;
 
 typedef enum {

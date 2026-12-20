@@ -46,7 +46,7 @@ static const char *TAG = "voice_ui";
 #define VOICE_TXT_ACT_REMAIN_SUFFIX "秒"
 #define VOICE_TXT_ACT_WAIT          "等待激活完成…"
 #define VOICE_TXT_IDLE_TITLE        "待机"
-#define VOICE_TXT_IDLE_HINT         "按 OK 开始说话"
+#define VOICE_TXT_IDLE_HINT         "按 OK 说：橙小伴"
 #define VOICE_TXT_LISTEN_TITLE      "聆听中"
 #define VOICE_TXT_LISTEN_HINT       "请说话，再按 OK 结束"
 #define VOICE_TXT_THINK_TITLE       "思考中…"

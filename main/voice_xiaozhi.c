@@ -14,6 +14,7 @@
 #include "esp_xiaozhi_chat.h"
 #include "esp_xiaozhi_info.h"
 #include "esp_xiaozhi_protocol.h"
+#include "voice_prefix.h"
 
 static const char *TAG = "voice_xiaozhi";
 
@@ -68,6 +69,7 @@ static volatile bool s_audio_channel_open;
 static volatile uint32_t s_session_generation;
 static volatile bool s_transport_connected;
 static volatile bool s_disconnect_emitted;
+static volatile bool s_turn_suppressed;
 static bool s_chat_initialized;
 static bool s_chat_started;
 static esp_xiaozhi_chat_handle_t s_chat_hd;
@@ -133,6 +135,34 @@ static bool is_session_lifecycle_event(voice_xiaozhi_event_type_t type)
            type == VOICE_XIAOZHI_EVENT_DISCONNECTED ||
            type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED ||
            type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED;
+}
+
+static bool turn_suppressed_get(void)
+{
+    return __atomic_load_n(&s_turn_suppressed, __ATOMIC_ACQUIRE);
+}
+
+static void turn_suppressed_set(bool suppressed)
+{
+    __atomic_store_n(&s_turn_suppressed, suppressed, __ATOMIC_RELEASE);
+}
+
+static bool is_turn_downlink_event(const voice_xiaozhi_event_t *event)
+{
+    if (event == NULL) {
+        return false;
+    }
+    switch (event->type) {
+    case VOICE_XIAOZHI_EVENT_AUDIO_OPUS:
+    case VOICE_XIAOZHI_EVENT_TTS_STATE:
+    case VOICE_XIAOZHI_EVENT_SPEECH_STARTED:
+    case VOICE_XIAOZHI_EVENT_SPEECH_STOPPED:
+        return true;
+    case VOICE_XIAOZHI_EVENT_TEXT:
+        return event->text_role == VOICE_XIAOZHI_TEXT_ASSISTANT;
+    default:
+        return false;
+    }
 }
 
 static void clear_info(void)
@@ -276,9 +306,15 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
 
     switch (event) {
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STARTED:
+        if (turn_suppressed_get()) {
+            return;
+        }
         ev.type = VOICE_XIAOZHI_EVENT_SPEECH_STARTED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STOPPED:
+        if (turn_suppressed_get()) {
+            return;
+        }
         ev.type = VOICE_XIAOZHI_EVENT_SPEECH_STOPPED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_ERROR:
@@ -293,16 +329,50 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
             copy_string(ev.source, sizeof(ev.source), "xiaozhi");
         }
         break;
-    case ESP_XIAOZHI_CHAT_EVENT_CHAT_TEXT:
-        ev.type = VOICE_XIAOZHI_EVENT_TEXT;
-        if (event_data != NULL) {
-            const esp_xiaozhi_chat_text_data_t *text = (const esp_xiaozhi_chat_text_data_t *)event_data;
-            ev.text_role = (text->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER) ?
-                           VOICE_XIAOZHI_TEXT_USER : VOICE_XIAOZHI_TEXT_ASSISTANT;
-            copy_string(ev.text, sizeof(ev.text), text->text);
+    case ESP_XIAOZHI_CHAT_EVENT_CHAT_TEXT: {
+        if (event_data == NULL) {
+            return;
         }
-        break;
+        const esp_xiaozhi_chat_text_data_t *text =
+            (const esp_xiaozhi_chat_text_data_t *)event_data;
+        const bool is_user = text->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER;
+        if (!is_user && turn_suppressed_get()) {
+            return;
+        }
+        ev.type = VOICE_XIAOZHI_EVENT_TEXT;
+        ev.text_role = is_user ? VOICE_XIAOZHI_TEXT_USER : VOICE_XIAOZHI_TEXT_ASSISTANT;
+        copy_string(ev.text, sizeof(ev.text), text->text);
+        if (!is_user) {
+            break;
+        }
+
+        /*
+         * Evaluate the prefix synchronously in the component callback.  The
+         * suppression flag must be visible before any later TTS or binary
+         * packet callback for this turn can enqueue an event.
+         */
+        const size_t text_len = strlen(ev.text);
+        const bool matched = voice_prefix_match(ev.text);
+        turn_suppressed_set(!matched);
+        if (matched) {
+            ESP_LOGI(TAG, "stt prefix=matched len=%u", (unsigned)text_len);
+        } else {
+            ESP_LOGW(TAG, "stt prefix=rejected len=%u text=%s",
+                     (unsigned)text_len, ev.text);
+        }
+
+        (void)enqueue_event(&ev, NULL, 0);
+        if (!matched) {
+            memset(&ev, 0, sizeof(ev));
+            ev.type = VOICE_XIAOZHI_EVENT_STT_REJECTED;
+            (void)enqueue_event(&ev, NULL, 0);
+        }
+        return;
+    }
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_TTS_STATE:
+        if (turn_suppressed_get()) {
+            return;
+        }
         ev.type = VOICE_XIAOZHI_EVENT_TTS_STATE;
         if (event_data != NULL) {
             const esp_xiaozhi_chat_tts_state_t *tts = (const esp_xiaozhi_chat_tts_state_t *)event_data;
@@ -343,6 +413,9 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
 static void voice_xiaozhi_packet_cb(const esp_xiaozhi_chat_audio_t *packet, void *ctx)
 {
     (void)ctx;
+    if (turn_suppressed_get()) {
+        return;
+    }
     if (packet == NULL || packet->payload == NULL || packet->payload_size == 0) {
         return;
     }
@@ -414,6 +487,7 @@ static esp_err_t voice_xiaozhi_do_init(void)
     s_chat_started = false;
     s_audio_channel_open = false;
     s_activation_poll_active = false;
+    turn_suppressed_set(false);
 
     esp_xiaozhi_protocol_capabilities_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -469,6 +543,7 @@ static esp_err_t voice_xiaozhi_do_init(void)
 static esp_err_t voice_xiaozhi_do_deinit(void)
 {
     s_activation_poll_active = false;
+    turn_suppressed_set(false);
     (void)session_generation_next();
     s_transport_connected = false;
     s_disconnect_emitted = true;
@@ -652,6 +727,7 @@ static void voice_xiaozhi_handle_start_chat(void)
         return;
     }
     (void)session_generation_next();
+    turn_suppressed_set(false);
     s_audio_channel_open = false;
     s_transport_connected = false;
     s_disconnect_emitted = false;
@@ -672,6 +748,7 @@ static void voice_xiaozhi_handle_stop_chat(void)
         return;
     }
     s_activation_poll_active = false;
+    turn_suppressed_set(false);
     (void)session_generation_next();
     s_transport_connected = false;
     s_disconnect_emitted = true;
@@ -725,6 +802,7 @@ static void voice_xiaozhi_handle_close_audio_channel(void)
     }
 
     (void)session_generation_next();
+    turn_suppressed_set(false);
     s_transport_connected = false;
     s_disconnect_emitted = true;
     esp_err_t err = esp_xiaozhi_chat_close_audio_channel(s_chat_hd);
@@ -757,6 +835,7 @@ static void voice_xiaozhi_handle_start_listening(void)
         emit_error_event(ESP_ERR_INVALID_STATE, "start_listening", "chat not started");
         return;
     }
+    turn_suppressed_set(false);
     esp_err_t err = esp_xiaozhi_chat_send_start_listening(s_chat_hd, VOICE_XIAOZHI_LISTENING_MODE);
     if (err != ESP_OK) {
         emit_error_event(err, "start_listening", esp_err_to_name(err));
@@ -785,6 +864,26 @@ static void voice_xiaozhi_handle_abort_speaking(void)
         s_chat_hd, ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_UNKNOWN);
     if (err != ESP_OK) {
         emit_error_event(err, "abort_speaking", esp_err_to_name(err));
+    }
+}
+
+/*
+ * Best-effort abort for the prefix gate.  A rejected utterance must not turn
+ * into an application ERROR event if the server has already stopped speaking
+ * or the session raced with a disconnect.
+ */
+static void voice_xiaozhi_send_abort_best_effort(const char *source)
+{
+    if (!s_chat_initialized || !s_chat_started) {
+        ESP_LOGW(TAG, "abort skipped (%s): chat not started",
+                 source != NULL ? source : "stt");
+        return;
+    }
+    esp_err_t err = esp_xiaozhi_chat_send_abort_speaking(
+        s_chat_hd, ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_UNKNOWN);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "abort failed (%s): %s",
+                 source != NULL ? source : "stt", esp_err_to_name(err));
     }
 }
 
@@ -906,13 +1005,21 @@ static void voice_xiaozhi_task(void *arg)
                                      (unsigned)current);
                         }
                     } else {
-                        if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED) {
-                            s_audio_channel_open = true;
-                        } else if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED ||
-                                   msg->event.type == VOICE_XIAOZHI_EVENT_DISCONNECTED) {
-                            s_audio_channel_open = false;
+                        if (msg->event.type == VOICE_XIAOZHI_EVENT_STT_REJECTED) {
+                            voice_xiaozhi_send_abort_best_effort("stt");
                         }
-                        emit_event(&msg->event);
+                        if (turn_suppressed_get() && is_turn_downlink_event(&msg->event)) {
+                            ESP_LOGD(TAG, "drop suppressed event type=%d",
+                                     (int)msg->event.type);
+                        } else {
+                            if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED) {
+                                s_audio_channel_open = true;
+                            } else if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED ||
+                                       msg->event.type == VOICE_XIAOZHI_EVENT_DISCONNECTED) {
+                                s_audio_channel_open = false;
+                            }
+                            emit_event(&msg->event);
+                        }
                     }
                 }
             } else {

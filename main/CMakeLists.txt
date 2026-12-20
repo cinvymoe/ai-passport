@@ -2,6 +2,7 @@ idf_component_register(
     SRCS "main.c"
          "voice_app.c"
          "voice_state.c"
+         "voice_prefix.c"
          "voice_xiaozhi.c"
          "voice_ui.c"
          "voice_audio.c"

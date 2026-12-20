@@ -332,6 +332,14 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
         (void)post_event(&out);
         return;
 
+    case VOICE_XIAOZHI_EVENT_STT_REJECTED:
+        s_accept_downlink = false;
+        s_listen_pending = false;
+        s_tts_stop_pending = false;
+        out.type = APP_EVENT_STT_REJECTED;
+        (void)post_event(&out);
+        return;
+
     case VOICE_XIAOZHI_EVENT_TTS_STATE:
         if (ev->tts_state == VOICE_XIAOZHI_TTS_START) {
             s_accept_downlink = true;
@@ -364,7 +372,7 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
         return;
 
     default:
-        /* TEXT, legacy SPEECH_*, SYSTEM_CMD and unknown events are not used. */
+        /* legacy SPEECH_*, SYSTEM_CMD and unknown events are not used. */
         return;
     }
 }
@@ -1102,6 +1110,31 @@ static void handle_battery(const app_event_t *ev)
     dispatch_state_event(&sev);
 }
 
+static void handle_stt_rejected(void)
+{
+    if (s_snap.state != VOICE_STATE_THINKING &&
+        s_snap.state != VOICE_STATE_LISTENING &&
+        s_snap.state != VOICE_STATE_SPEAKING) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "stt rejected; returning idle");
+    s_accept_downlink = false;
+    s_listen_pending = false;
+    s_tts_stop_pending = false;
+    if (s_audio_ready) {
+        voice_audio_abort_playback();
+        if (voice_audio_is_listening()) {
+            (void)voice_audio_stop_listen();
+        }
+    }
+    log_stage_heap("stt rejected");
+
+    voice_state_event_t sev = {0};
+    sev.type = VOICE_EVENT_STT_REJECTED;
+    dispatch_state_event(&sev);
+}
+
 static void handle_app_error(const app_event_t *ev)
 {
     const char *text = ev->data.error;
@@ -1187,6 +1220,9 @@ static void handle_app_event(const app_event_t *ev)
         break;
     case APP_EVENT_ERROR:
         handle_app_error(ev);
+        break;
+    case APP_EVENT_STT_REJECTED:
+        handle_stt_rejected();
         break;
     default:
         break;
