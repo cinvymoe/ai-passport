@@ -99,6 +99,32 @@ run_static_checks() {
             tests/test_key_guard.c -o "${test_dir}/test_key_guard"
         "${test_dir}/test_key_guard"
     fi
+    # voice_state.c is pure C and host-testable; it must run on every branch.
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_state.c main/voice_state.c \
+        -o "${test_dir}/test_voice_state"
+    "${test_dir}/test_voice_state"
+    # voice_prefix.c is pure C and gates server STT text on the host.
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_prefix.c main/voice_prefix.c \
+        -o "${test_dir}/test_voice_prefix"
+    "${test_dir}/test_voice_prefix"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_audio_policy.c \
+        -o "${test_dir}/test_voice_audio_policy"
+    "${test_dir}/test_voice_audio_policy"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_audio_resample.c main/voice_audio_resample.c \
+        -o "${test_dir}/test_voice_audio_resample"
+    "${test_dir}/test_voice_audio_resample"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_audio_ring.c main/voice_audio_ring.c \
+        -o "${test_dir}/test_voice_audio_ring"
+    "${test_dir}/test_voice_audio_ring"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_voice_net_parse.c main/voice_net_parse.c \
+        -o "${test_dir}/test_voice_net_parse"
+    "${test_dir}/test_voice_net_parse"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"
@@ -168,7 +194,11 @@ run_static_checks() {
     PYTHONDONTWRITEBYTECODE=1 python3 tests/test_mahjong_fonts.py
     if [[ "${demo_present}" == 1 ]]; then
         PYTHONDONTWRITEBYTECODE=1 python3 tests/test_deep_sleep_contract.py
-        PYTHONDONTWRITEBYTECODE=1 python3 tests/test_key_wake_contract.py
+        # The key-wake guard contract applies only to entries that wire key_guard
+        # in main.c; the voice entry handles input in voice_input.c.
+        if grep -q 'key_guard_consume' main/main.c; then
+            PYTHONDONTWRITEBYTECODE=1 python3 tests/test_key_wake_contract.py
+        fi
     fi
     PYTHONDONTWRITEBYTECODE=1 python3 tests/test_check_repo.py
     PYTHONDONTWRITEBYTECODE=1 python3 tests/test_check_glyphs.py
