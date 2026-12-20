@@ -312,9 +312,11 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
 
     switch (id) {
     case ESP_XIAOZHI_CHAT_EVENT_CONNECTED:
+        ESP_LOGI(TAG, "websocket connected");
         ev.type = VOICE_XIAOZHI_EVENT_CONNECTED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_DISCONNECTED:
+        ESP_LOGW(TAG, "websocket disconnected");
         ev.type = VOICE_XIAOZHI_EVENT_DISCONNECTED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_OPENED:
@@ -485,7 +487,7 @@ static void voice_xiaozhi_handle_request_info(void)
     if (ev.has_activation_code) {
         ESP_LOGI(TAG, "activation required, code: %s", ev.activation_code);
     } else {
-        ESP_LOGI(TAG, "no activation required");
+        ESP_LOGI(TAG, "device activated or already bound; info refreshed, websocket config stored");
     }
     emit_event(&ev);
 }
@@ -499,11 +501,6 @@ static void voice_xiaozhi_handle_start_activation_poll(void)
     if (s_activation_poll_active) {
         return;
     }
-    if (s_info_valid && s_info.has_activation_challenge) {
-        emit_activation_done(false, ESP_ERR_NOT_SUPPORTED,
-                             "activation v2 challenge requires sign_challenge (not supported)");
-        return;
-    }
     if (!s_info_valid || !s_info.has_activation_code) {
         emit_activation_done(false, ESP_ERR_INVALID_STATE, "no activation code");
         return;
@@ -514,7 +511,8 @@ static void voice_xiaozhi_handle_start_activation_poll(void)
     s_activation_deadline_ms = now + (int64_t)s_activation_timeout_ms;
     s_next_poll_ms = now;
     s_activation_poll_active = true;
-    ESP_LOGI(TAG, "activation polling started (timeout %u ms)", (unsigned)s_activation_timeout_ms);
+    ESP_LOGI(TAG, "activation polling started (v1, timeout %u ms, challenge present=%d)",
+             (unsigned)s_activation_timeout_ms, s_info.has_activation_challenge ? 1 : 0);
 }
 
 static void voice_xiaozhi_activation_poll_step(void)
@@ -541,9 +539,10 @@ static void voice_xiaozhi_activation_poll_step(void)
 
     /*
      * esp_xiaozhi 0.2.0's activation payload builder rejects info without a
-     * challenge even for v1 POST {}. We already rejected real v2 challenges in
-     * start_activation_poll(), so synthesize an empty challenge on a shallow
-     * copy and force the no-serial path to send {}.
+     * challenge even for v1 POST {}. This firmware is fixed to v1 (no eFuse
+     * serial/signing key), so synthesize an empty challenge on a shallow copy
+     * and force the no-serial path: the component then sends
+     * Activation-Version: 1, no Serial-Number, and POST body {}.
      */
     esp_xiaozhi_chat_info_t request_info = s_info;
     request_info.has_activation_challenge = true;
@@ -555,6 +554,7 @@ static void voice_xiaozhi_activation_poll_step(void)
     if (err == ESP_OK) {
         s_activation_poll_active = false;
         clear_info();
+        ESP_LOGI(TAG, "activation accepted by server (activated); refreshing device info");
         emit_activation_done(true, ESP_OK, NULL);
         return;
     }
@@ -626,7 +626,7 @@ static void voice_xiaozhi_handle_open_audio_channel(void)
         return;
     }
     s_audio_channel_open = true;
-    ESP_LOGI(TAG, "audio channel opened");
+    ESP_LOGI(TAG, "hello complete; audio channel opened");
 }
 
 static void voice_xiaozhi_handle_close_audio_channel(void)

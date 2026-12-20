@@ -869,7 +869,7 @@ static void handle_xiaozhi_info(const app_event_t *ev)
 
     if (s_snap.state == VOICE_STATE_ACTIVATING) {
         if (s_snap.activation_challenge_required) {
-            ESP_LOGW(TAG, "activation v2 challenge is not supported");
+            ESP_LOGI(TAG, "activation required (v1 request; challenge field present)");
         } else {
             ESP_LOGI(TAG, "activation required");
         }
@@ -898,7 +898,7 @@ static void handle_activation_result(const app_event_t *ev)
               ev->data.activation_result.error);
 
     if (sev.data.activation_result.ok) {
-        ESP_LOGI(TAG, "activation complete");
+        ESP_LOGI(TAG, "activation complete; refreshing device info before chat");
     } else {
         ESP_LOGE(TAG, "activation failed: %s",
                  sev.data.activation_result.error[0] != '\0'

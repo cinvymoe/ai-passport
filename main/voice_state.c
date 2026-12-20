@@ -210,8 +210,14 @@ void voice_state_handle(voice_state_t *state,
         if (ev->data.activation_result.ok) {
             clear_activation(snap);
             clear_error(snap);
+            /*
+             * Binding is not complete until the application fetches device
+             * info again: the post-activation response carries the WebSocket
+             * (or MQTT) configuration that the component persists before chat
+             * transport can start.
+             */
             set_state(state, snap, VOICE_STATE_CONNECTING);
-            add_action(actions, VOICE_ACTION_START_CHAT | VOICE_ACTION_UPDATE_UI);
+            add_action(actions, VOICE_ACTION_REQUEST_XIAOZHI_INFO | VOICE_ACTION_UPDATE_UI);
         } else {
             set_state(state, snap, VOICE_STATE_ERROR);
             copy_text(snap->error, sizeof(snap->error),

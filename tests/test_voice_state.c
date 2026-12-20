@@ -371,10 +371,15 @@ static bool test_activation_result(void)
 
     actions = activation(&f, true, false, NULL);
     CHECK(f.state == VOICE_STATE_CONNECTING);
-    CHECK(actions == (VOICE_ACTION_START_CHAT | VOICE_ACTION_UPDATE_UI));
+    CHECK(actions == (VOICE_ACTION_REQUEST_XIAOZHI_INFO | VOICE_ACTION_UPDATE_UI));
     CHECK(f.snap.activation_code[0] == '\0');
     CHECK(f.snap.activation_remaining_s == 0);
     CHECK(!f.snap.activation_challenge_required);
+
+    /* Binding response has no activation; refreshed info yields WS config. */
+    actions = info(&f, true, false, NULL, NULL, 0, NULL, false);
+    CHECK(f.state == VOICE_STATE_CONNECTING);
+    CHECK(actions == (VOICE_ACTION_START_CHAT | VOICE_ACTION_UPDATE_UI));
 
     fixture_init(&f);
     (void)boot(&f, true, true);
