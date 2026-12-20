@@ -186,6 +186,7 @@ components/bsp/include/  Public BSP APIs and bsp_pins.h hardware facts
 components/bsp/src/      Display, button, audio, battery, and shared-I2C implementations
 main/                    Minimal menu, LVGL UI, and independent hardware demo pages
 tests/                   Lightweight logic tests that can run without hardware
+specs/                   Mahjong capability specifications (English / Simplified Chinese)
 tools/                   Shared local/CI validation and firmware verification scripts
 docs/                    Project docs, changelog, engineering/contribution rules, and design references
 .github/                 GitHub community files, PR template, issue forms, and CI workflows
@@ -207,6 +208,7 @@ provide reference material. Choose the entry that matches your task.
 | --- | --- |
 | [Development](/docs/development/README.md) | AI workflow, engineering conventions, CI, and release guidance |
 | [AI skills](/skills/README.md) | Development, environment setup, builds, device testing, and debugging |
+| [Mahjong capability specs](/specs/README.md) | Direct boot, score transfer, auto sleep, and settings web behavior |
 | [Hardware](/docs/hardware-design/README.md) | Board facts, interface boundaries, acceptance checklists, and troubleshooting |
 | [Chinese fonts](/docs/development/engineering/lvgl-chinese-fonts.md) | Glyph coverage, widget font selection, and blank-text troubleshooting |
 | [Wi-Fi provisioning](/docs/development/engineering/wifi-provisioning.md) | Bluetooth provisioning reference and companion mini program |
