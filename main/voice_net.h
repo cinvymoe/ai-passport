@@ -36,7 +36,10 @@ esp_err_t voice_net_init(const voice_net_config_t *cfg);
 
 bool voice_net_has_credentials(void);
 
-/* Non-blocking. Credentials present -> connect STA; otherwise start provisioning. */
+/*
+ * Non-blocking. With credentials: connect STA, or cancel a pending retry delay
+ * and connect immediately. Without credentials: no-op (use the provisioning API).
+ */
 esp_err_t voice_net_start(void);
 
 /* Non-blocking. Starts SoftAP + HTTP + DNS captive portal; repeated calls are safe. */
@@ -56,7 +59,10 @@ bool voice_net_is_connected(void);
 /* Returns ESP_ERR_INVALID_STATE when not connected, ESP_ERR_INVALID_SIZE if buf is too small. */
 esp_err_t voice_net_get_ip(char *buf, size_t len);
 
-/* Erases the app-owned credentials and disconnects; runs on the worker task. */
+/*
+ * Explicit erase of the app-owned credentials and disconnect; runs on the worker
+ * task. Runtime connection failures never call this automatically.
+ */
 esp_err_t voice_net_clear_credentials(void);
 
 #ifdef __cplusplus

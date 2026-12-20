@@ -154,8 +154,7 @@ void voice_state_handle(voice_state_t *state,
                                    *state == VOICE_STATE_IDLE ||
                                    *state == VOICE_STATE_LISTENING ||
                                    *state == VOICE_STATE_THINKING ||
-                                   *state == VOICE_STATE_SPEAKING ||
-                                   *state == VOICE_STATE_ERROR;
+                                   *state == VOICE_STATE_SPEAKING;
                 if (had_session) {
                     add_action(actions, VOICE_ACTION_STOP_CHAT);
                 }
@@ -164,8 +163,10 @@ void voice_state_handle(voice_state_t *state,
             snap->session_connected = false;
             clear_activation(snap);
             clear_error(snap);
-            set_state(state, snap, VOICE_STATE_PROVISIONING);
-            add_action(actions, VOICE_ACTION_START_PROVISIONING | VOICE_ACTION_UPDATE_UI);
+            set_state(state, snap, VOICE_STATE_ERROR);
+            copy_text(snap->error, sizeof(snap->error),
+                      "Wi-Fi 连接失败，按 OK 重试");
+            add_action(actions, VOICE_ACTION_UPDATE_UI);
             break;
 
         default:

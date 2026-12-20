@@ -902,7 +902,7 @@ static void handle_wifi_state(const app_event_t *ev)
         s_accept_downlink = false;
         s_listen_pending = false;
         s_tts_stop_pending = false;
-        ESP_LOGW(TAG, "wifi connect failed; entering provisioning");
+        ESP_LOGW(TAG, "wifi connection lost; keeping credentials and retrying");
         log_stage_heap("wifi error");
         break;
     default:

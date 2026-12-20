@@ -219,6 +219,7 @@ static bool test_boot_with_credentials(void)
 static bool test_wifi_transitions(void)
 {
     fixture_t f;
+    const char *wifi_error = "Wi-Fi 连接失败，按 OK 重试";
     fixture_init(&f);
     (void)boot(&f, true, false);
 
@@ -233,13 +234,22 @@ static bool test_wifi_transitions(void)
     CHECK(f.state == VOICE_STATE_CONNECTING);
     CHECK(actions == (VOICE_ACTION_REQUEST_XIAOZHI_INFO | VOICE_ACTION_UPDATE_UI));
 
+    /* A failed connection enters ERROR and never forces provisioning. */
     actions = wifi(&f, VOICE_WIFI_ERROR);
-    CHECK(f.state == VOICE_STATE_PROVISIONING);
-    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_START_PROVISIONING |
-                      VOICE_ACTION_UPDATE_UI));
+    CHECK(f.state == VOICE_STATE_ERROR);
+    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_START_PROVISIONING) == 0);
     CHECK(!f.snap.wifi_connected);
     CHECK(f.snap.wifi_connect_failed);
+    CHECK(strcmp(f.snap.error, wifi_error) == 0);
 
+    /* Repeated background failures in ERROR only refresh the UI. */
+    actions = wifi(&f, VOICE_WIFI_ERROR);
+    CHECK(f.state == VOICE_STATE_ERROR);
+    CHECK(actions == VOICE_ACTION_UPDATE_UI);
+    CHECK(f.snap.wifi_connect_failed);
+
+    /* Explicit provisioning events still drive the provisioning screens. */
     actions = wifi(&f, VOICE_WIFI_PROVISIONING);
     CHECK(f.state == VOICE_STATE_PROVISIONING);
     CHECK(actions == VOICE_ACTION_UPDATE_UI);
@@ -265,19 +275,59 @@ static bool test_wifi_transitions(void)
     CHECK(f.state == VOICE_STATE_IDLE);
     CHECK(actions == VOICE_ACTION_UPDATE_UI);
 
-    /* A failed connection during a session tears it down and shows the notice. */
+    /* A failed connection during a session tears it down into ERROR. */
     actions = wifi(&f, VOICE_WIFI_ERROR);
-    CHECK(f.state == VOICE_STATE_PROVISIONING);
-    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_START_PROVISIONING |
-                      VOICE_ACTION_UPDATE_UI));
+    CHECK(f.state == VOICE_STATE_ERROR);
+    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_START_PROVISIONING) == 0);
     CHECK(f.snap.wifi_connect_failed);
     CHECK(!f.snap.session_connected);
+    CHECK(!f.snap.wifi_connected);
+    CHECK(strcmp(f.snap.error, wifi_error) == 0);
 
-    /* Connecting from provisioning clears the failure notice. */
+    /* OK in ERROR retries with retained credentials, without provisioning. */
+    actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_CONNECTING);
+    CHECK(actions == (VOICE_ACTION_RETRY | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_START_PROVISIONING) == 0);
+    CHECK(f.snap.error[0] == '\0');
+    CHECK(f.snap.wifi_connect_failed);
+
+    /* Background reconnect from ERROR resumes normally. */
+    fixture_init(&f);
+    (void)boot(&f, true, false);
+    (void)wifi(&f, VOICE_WIFI_CONNECTED);
+    (void)wifi(&f, VOICE_WIFI_ERROR);
+    CHECK(f.state == VOICE_STATE_ERROR);
     actions = wifi(&f, VOICE_WIFI_CONNECTED);
-    CHECK(f.state == VOICE_STATE_PROVISIONING);
-    CHECK(actions == VOICE_ACTION_UPDATE_UI);
+    CHECK(f.state == VOICE_STATE_CONNECTING);
+    CHECK(actions == (VOICE_ACTION_REQUEST_XIAOZHI_INFO | VOICE_ACTION_UPDATE_UI));
+    CHECK(f.snap.wifi_connected);
     CHECK(!f.snap.wifi_connect_failed);
+    CHECK(f.snap.error[0] == '\0');
+
+    /* A failed connection while SPEAKING tears down chat and enters ERROR. */
+    fixture_init(&f);
+    CHECK(reach_idle(&f));
+    (void)send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(tts(&f, VOICE_TTS_SPEECH_STARTED) == VOICE_ACTION_UPDATE_UI);
+    CHECK(f.state == VOICE_STATE_SPEAKING);
+    actions = wifi(&f, VOICE_WIFI_ERROR);
+    CHECK(f.state == VOICE_STATE_ERROR);
+    CHECK(actions == (VOICE_ACTION_STOP_CHAT | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_START_PROVISIONING) == 0);
+    CHECK(f.snap.wifi_connect_failed);
+    CHECK(!f.snap.wifi_connected);
+    CHECK(!f.snap.session_connected);
+    CHECK(strcmp(f.snap.error, wifi_error) == 0);
+
+    /* Long OK still explicitly enters provisioning. */
+    actions = send_type(&f, VOICE_EVENT_LONG_OK);
+    CHECK(f.state == VOICE_STATE_PROVISIONING);
+    CHECK(actions == (VOICE_ACTION_STOP_CHAT |
+                      VOICE_ACTION_START_PROVISIONING | VOICE_ACTION_UPDATE_UI));
+    CHECK(!f.snap.wifi_connect_failed);
+    CHECK(f.snap.error[0] == '\0');
     return true;
 }
 

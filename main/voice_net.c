@@ -28,6 +28,8 @@ static const char *TAG = "voice_net";
 #define VOICE_NET_QUEUE_DEPTH 16
 #define VOICE_NET_STA_MAX_ATTEMPTS 3
 #define VOICE_NET_STA_RETRY_MS 2500
+#define VOICE_NET_STA_BACKOFF_MS 10000
+#define VOICE_NET_STA_RECONNECT_MS 3000
 #define VOICE_NET_STA_TIMEOUT_MS 12000
 #define VOICE_NET_SAVED_DELAY_MS 500
 
@@ -224,20 +226,6 @@ static esp_err_t nvs_erase_credentials(void)
     return err;
 }
 
-static void forget_credentials(void)
-{
-    esp_err_t err = nvs_erase_credentials();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "erase credentials failed: %s", esp_err_to_name(err));
-    }
-    memset(s_cred_ssid, 0, sizeof(s_cred_ssid));
-    memset(s_cred_pass, 0, sizeof(s_cred_pass));
-    memset(s_pending_ssid, 0, sizeof(s_pending_ssid));
-    memset(s_pending_pass, 0, sizeof(s_pending_pass));
-    s_pending_save = false;
-    s_has_credentials = false;
-}
-
 static bool adopt_pending_credentials(void)
 {
     if (!s_pending_save) {
@@ -295,13 +283,17 @@ static void sta_attempt_failed(void)
 {
     s_deadline_us = 0;
     if (s_attempt >= VOICE_NET_STA_MAX_ATTEMPTS) {
-        s_sta_state = STA_IDLE;
-        s_retry_at_us = 0;
+        int failed_attempts = s_attempt;
+        s_retry_at_us = esp_timer_get_time() +
+                        (int64_t)VOICE_NET_STA_BACKOFF_MS * 1000;
+        s_attempt = 0;
         s_attempt_timed_out = false;
         set_connected(false, 0);
-        ESP_LOGW(TAG, "STA connect failed after %d attempts (last reason %u)",
-                 s_attempt, (unsigned)s_last_disconnect_reason);
-        forget_credentials();
+        ESP_LOGW(TAG,
+                 "STA connect failed after %d attempts (last reason %u); "
+                 "keeping credentials, retrying in %d ms",
+                 failed_attempts, (unsigned)s_last_disconnect_reason,
+                 VOICE_NET_STA_BACKOFF_MS);
         emit_disconnect_failure("connect_failed");
     } else {
         s_retry_at_us = esp_timer_get_time() + (int64_t)VOICE_NET_STA_RETRY_MS * 1000;
@@ -399,13 +391,17 @@ static void handle_sta_disconnected(uint32_t reason)
                  s_attempt, (unsigned)reason);
         sta_attempt_failed();
     } else if (s_sta_state == STA_CONNECTED) {
-        ESP_LOGW(TAG, "STA disconnected (reason %u); returning to provisioning",
-                 (unsigned)reason);
-        s_sta_state = STA_IDLE;
-        s_retry_at_us = 0;
+        ESP_LOGW(TAG,
+                 "STA disconnected (reason %u); keeping credentials, "
+                 "reconnecting in %d ms",
+                 (unsigned)reason, VOICE_NET_STA_RECONNECT_MS);
+        s_sta_state = STA_CONNECTING;
+        s_attempt = 0;
+        s_retry_at_us = esp_timer_get_time() +
+                        (int64_t)VOICE_NET_STA_RECONNECT_MS * 1000;
         s_deadline_us = 0;
+        s_attempt_timed_out = false;
         set_connected(false, 0);
-        forget_credentials();
         emit_disconnect_failure("disconnected");
     }
 }
@@ -558,11 +554,21 @@ static void handle_start(void)
     if (s_prov_active || s_prov_saved_pending) {
         return;
     }
-    if (s_sta_state == STA_CONNECTING || s_sta_state == STA_CONNECTED) {
+    if (s_sta_state == STA_CONNECTED) {
         return;
     }
     if (!s_has_credentials) {
-        start_provisioning_now(false);
+        ESP_LOGW(TAG, "connect requested without credentials; waiting for provisioning");
+        return;
+    }
+    if (s_sta_state == STA_CONNECTING) {
+        if (s_retry_at_us <= 0) {
+            return;
+        }
+        ESP_LOGI(TAG, "retry requested; starting STA now (pending retry cancelled)");
+        s_attempt = 0;
+        s_retry_at_us = 0;
+        sta_start_attempt();
         return;
     }
     sta_begin();
