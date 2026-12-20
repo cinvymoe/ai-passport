@@ -215,6 +215,7 @@ static void capture_task(void *arg)
             stats_add(&s_stats.capture_read_errors);
             if (!error_reported) {
                 error_reported = true;
+                ESP_LOGE(TAG, "capture read failed: %s", esp_err_to_name(read_err));
                 emit_event(VOICE_AUDIO_EV_ERROR);
             }
             vTaskDelay(pdMS_TO_TICKS(VOICE_AUDIO_RETRY_DELAY_MS));
@@ -268,7 +269,10 @@ static void capture_task(void *arg)
 
     s_listen_running = false;
     s_stats.capture_stack_hwm = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
-    ESP_LOGI(TAG, "capture stack hwm=%u", (unsigned)s_stats.capture_stack_hwm);
+    ESP_LOGI(TAG, "capture stopped frames=%lu errors=%lu stack hwm=%u",
+             (unsigned long)s_stats.capture_frames,
+             (unsigned long)s_stats.capture_read_errors,
+             (unsigned)s_stats.capture_stack_hwm);
     emit_event(VOICE_AUDIO_EV_LISTEN_STOPPED);
     xSemaphoreGive(s_listen_stopped_sem);
     vTaskDelete(NULL);

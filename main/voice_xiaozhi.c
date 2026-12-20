@@ -45,6 +45,7 @@ typedef enum {
 typedef struct {
     voice_xiaozhi_cmd_t cmd;
     bool has_event;
+    uint32_t generation;
     voice_xiaozhi_event_t event;
     void *payload;
     size_t payload_len;
@@ -61,6 +62,9 @@ static TaskHandle_t s_task;
 static volatile bool s_task_running;
 
 static volatile bool s_audio_channel_open;
+static volatile uint32_t s_session_generation;
+static volatile bool s_transport_connected;
+static volatile bool s_disconnect_emitted;
 static bool s_chat_initialized;
 static bool s_chat_started;
 static esp_xiaozhi_chat_handle_t s_chat_hd;
@@ -107,6 +111,24 @@ static uint32_t clamp_activation_timeout_ms(int timeout_ms)
         return VOICE_XIAOZHI_ACTIVATION_TIMEOUT_MAX_MS;
     }
     return (uint32_t)timeout_ms;
+}
+
+static uint32_t session_generation_current(void)
+{
+    return __atomic_load_n(&s_session_generation, __ATOMIC_RELAXED);
+}
+
+static uint32_t session_generation_next(void)
+{
+    return __atomic_add_fetch(&s_session_generation, 1u, __ATOMIC_RELAXED);
+}
+
+static bool is_session_lifecycle_event(voice_xiaozhi_event_type_t type)
+{
+    return type == VOICE_XIAOZHI_EVENT_CONNECTED ||
+           type == VOICE_XIAOZHI_EVENT_DISCONNECTED ||
+           type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED ||
+           type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED;
 }
 
 static void clear_info(void)
@@ -184,6 +206,7 @@ static bool enqueue_event(const voice_xiaozhi_event_t *event, const uint8_t *aud
     }
     msg->cmd = VOICE_XIAOZHI_CMD_EVENT;
     msg->has_event = true;
+    msg->generation = session_generation_current();
     msg->event = *event;
     msg->event.data = NULL;
 
@@ -312,10 +335,17 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
 
     switch (id) {
     case ESP_XIAOZHI_CHAT_EVENT_CONNECTED:
+        s_transport_connected = true;
+        s_disconnect_emitted = false;
         ESP_LOGI(TAG, "websocket connected");
         ev.type = VOICE_XIAOZHI_EVENT_CONNECTED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_DISCONNECTED:
+        if (!s_transport_connected || s_disconnect_emitted) {
+            return;
+        }
+        s_disconnect_emitted = true;
+        s_transport_connected = false;
         ESP_LOGW(TAG, "websocket disconnected");
         ev.type = VOICE_XIAOZHI_EVENT_DISCONNECTED;
         break;
@@ -323,6 +353,12 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
         ev.type = VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_CLOSED:
+        if (!s_transport_connected) {
+            /* The transport-disconnect path already reports session loss. */
+            return;
+        }
+        s_transport_connected = false;
+        s_disconnect_emitted = true;
         ev.type = VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_SERVER_GOODBYE:
@@ -339,6 +375,9 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
 static esp_err_t voice_xiaozhi_do_init(void)
 {
     clear_info();
+    (void)session_generation_next();
+    s_transport_connected = false;
+    s_disconnect_emitted = false;
     s_chat_started = false;
     s_audio_channel_open = false;
     s_activation_poll_active = false;
@@ -397,6 +436,9 @@ static esp_err_t voice_xiaozhi_do_init(void)
 static esp_err_t voice_xiaozhi_do_deinit(void)
 {
     s_activation_poll_active = false;
+    (void)session_generation_next();
+    s_transport_connected = false;
+    s_disconnect_emitted = true;
 
     if (s_chat_initialized) {
         if (s_event_registered) {
@@ -576,13 +618,18 @@ static void voice_xiaozhi_handle_start_chat(void)
     if (s_chat_started) {
         return;
     }
+    (void)session_generation_next();
+    s_audio_channel_open = false;
+    s_transport_connected = false;
+    s_disconnect_emitted = false;
     esp_err_t err = esp_xiaozhi_chat_start(s_chat_hd);
     if (err != ESP_OK) {
         emit_error_event(err, "start_chat", esp_err_to_name(err));
         return;
     }
     s_chat_started = true;
-    ESP_LOGI(TAG, "chat start requested");
+    ESP_LOGI(TAG, "chat start requested (session %lu)",
+             (unsigned)session_generation_current());
 }
 
 static void voice_xiaozhi_handle_stop_chat(void)
@@ -592,6 +639,9 @@ static void voice_xiaozhi_handle_stop_chat(void)
         return;
     }
     s_activation_poll_active = false;
+    (void)session_generation_next();
+    s_transport_connected = false;
+    s_disconnect_emitted = true;
     esp_err_t err = esp_xiaozhi_chat_stop(s_chat_hd);
     if (err != ESP_OK) {
         /* Keep the handle so a later stop_chat() can retry. */
@@ -600,7 +650,8 @@ static void voice_xiaozhi_handle_stop_chat(void)
     }
     s_chat_started = false;
     s_audio_channel_open = false;
-    ESP_LOGI(TAG, "chat stopped");
+    ESP_LOGI(TAG, "chat stopped (session %lu)",
+             (unsigned)session_generation_current());
 }
 
 static void voice_xiaozhi_handle_open_audio_channel(void)
@@ -626,7 +677,8 @@ static void voice_xiaozhi_handle_open_audio_channel(void)
         return;
     }
     s_audio_channel_open = true;
-    ESP_LOGI(TAG, "hello complete; audio channel opened");
+    ESP_LOGI(TAG, "hello complete; audio channel opened (session %lu)",
+             (unsigned)session_generation_current());
 }
 
 static void voice_xiaozhi_handle_close_audio_channel(void)
@@ -639,6 +691,9 @@ static void voice_xiaozhi_handle_close_audio_channel(void)
         return;
     }
 
+    (void)session_generation_next();
+    s_transport_connected = false;
+    s_disconnect_emitted = true;
     esp_err_t err = esp_xiaozhi_chat_close_audio_channel(s_chat_hd);
     if (err != ESP_OK) {
         emit_error_event(err, "close_audio_channel", esp_err_to_name(err));
@@ -772,6 +827,9 @@ static bool voice_xiaozhi_process_command(voice_xiaozhi_msg_t *msg)
         voice_xiaozhi_handle_abort_speaking();
         return true;
     case VOICE_XIAOZHI_CMD_SEND_OPUS:
+        if (msg->generation != session_generation_current()) {
+            return true;
+        }
         voice_xiaozhi_handle_send_opus(msg);
         return true;
     default:
@@ -789,13 +847,28 @@ static void voice_xiaozhi_task(void *arg)
             bool keep_running = true;
             if (msg->cmd == VOICE_XIAOZHI_CMD_EVENT) {
                 if (msg->has_event) {
-                    if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED) {
-                        s_audio_channel_open = true;
-                    } else if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED ||
-                               msg->event.type == VOICE_XIAOZHI_EVENT_DISCONNECTED) {
-                        s_audio_channel_open = false;
+                    uint32_t current = session_generation_current();
+                    if (msg->generation != current) {
+                        if (is_session_lifecycle_event(msg->event.type)) {
+                            ESP_LOGI(TAG, "drop stale event type=%d (session %lu != %lu)",
+                                     (int)msg->event.type,
+                                     (unsigned)msg->generation,
+                                     (unsigned)current);
+                        } else {
+                            ESP_LOGD(TAG, "drop stale event type=%d (session %lu != %lu)",
+                                     (int)msg->event.type,
+                                     (unsigned)msg->generation,
+                                     (unsigned)current);
+                        }
+                    } else {
+                        if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED) {
+                            s_audio_channel_open = true;
+                        } else if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED ||
+                                   msg->event.type == VOICE_XIAOZHI_EVENT_DISCONNECTED) {
+                            s_audio_channel_open = false;
+                        }
+                        emit_event(&msg->event);
                     }
-                    emit_event(&msg->event);
                 }
             } else {
                 keep_running = voice_xiaozhi_process_command(msg);
@@ -883,6 +956,9 @@ esp_err_t voice_xiaozhi_init(const voice_xiaozhi_config_t *cfg)
     s_event_registered = false;
     s_event_instance = NULL;
     s_audio_channel_open = false;
+    __atomic_store_n(&s_session_generation, 0u, __ATOMIC_RELAXED);
+    s_transport_connected = false;
+    s_disconnect_emitted = false;
     s_init_result = ESP_FAIL;
     s_deinit_result = ESP_FAIL;
 
@@ -1049,6 +1125,7 @@ esp_err_t voice_xiaozhi_send_opus(const uint8_t *data, size_t len, uint32_t time
     msg->payload = copy;
     msg->payload_len = len;
     msg->timestamp_ms = timestamp_ms;
+    msg->generation = session_generation_current();
 
     if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
         free(copy);

@@ -30,6 +30,7 @@
 #define VOICE_APP_TASK_PRIORITY 5
 #define VOICE_APP_RECEIVE_TIMEOUT_MS 200
 #define VOICE_APP_STATS_PERIOD_MS 30000
+#define VOICE_APP_THINKING_TIMEOUT_MS 20000u
 #define VOICE_APP_INITIAL_VOLUME 70u
 
 /* Fixed provisioning AP password. Never log or repeat it outside this source. */
@@ -46,6 +47,7 @@ static char s_ap_ssid[32];
 static char s_ap_password[32];
 static char s_ap_url[48];
 static int64_t s_tick_anchor_ms;
+static int64_t s_thinking_anchor_ms;
 static volatile bool s_accept_downlink;
 static bool s_listen_pending;
 static bool s_tts_stop_pending;
@@ -96,6 +98,45 @@ static const char *state_name(voice_state_t state)
         return "ERROR";
     default:
         return "UNKNOWN";
+    }
+}
+
+static const char *reset_reason_name(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON:
+        return "poweron";
+    case ESP_RST_EXT:
+        return "external";
+    case ESP_RST_SW:
+        return "software";
+    case ESP_RST_PANIC:
+        return "panic";
+    case ESP_RST_INT_WDT:
+        return "interrupt-wdt";
+    case ESP_RST_TASK_WDT:
+        return "task-wdt";
+    case ESP_RST_WDT:
+        return "wdt";
+    case ESP_RST_DEEPSLEEP:
+        return "deepsleep";
+    case ESP_RST_BROWNOUT:
+        return "brownout";
+    case ESP_RST_SDIO:
+        return "sdio";
+    case ESP_RST_USB:
+        return "usb";
+    case ESP_RST_JTAG:
+        return "jtag";
+    case ESP_RST_EFUSE:
+        return "efuse";
+    case ESP_RST_PWR_GLITCH:
+        return "power-glitch";
+    case ESP_RST_CPU_LOCKUP:
+        return "cpu-lockup";
+    case ESP_RST_UNKNOWN:
+    default:
+        return "unknown";
     }
 }
 
@@ -315,6 +356,12 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
                     ev->error[0] != '\0' ? ev->error : esp_err_to_name(ev->error_code));
         return;
 
+    case VOICE_XIAOZHI_EVENT_TEXT:
+        ESP_LOGI(TAG, "text %s len=%u",
+                 ev->text_role == VOICE_XIAOZHI_TEXT_USER ? "user" : "assistant",
+                 (unsigned)strlen(ev->text));
+        return;
+
     default:
         /* TEXT, legacy SPEECH_*, SYSTEM_CMD and unknown events are not used. */
         return;
@@ -405,10 +452,11 @@ static void log_diagnostics(void)
     voice_audio_stats_t st = {0};
     voice_audio_get_stats(&st);
     ESP_LOGI(TAG,
-             "audio rate=%lu frames=%lu send_fail=%lu enc_err=%lu play_q=%lu drop=%lu dec_err=%lu write_err=%lu aborts=%lu cap_hwm=%lu play_hwm=%lu",
+             "audio rate=%lu frames=%lu send_fail=%lu read_err=%lu enc_err=%lu play_q=%lu drop=%lu dec_err=%lu write_err=%lu aborts=%lu cap_hwm=%lu play_hwm=%lu",
              (unsigned long)st.playback_rate_hz,
              (unsigned long)st.capture_frames,
              (unsigned long)st.send_failures,
+             (unsigned long)st.capture_read_errors,
              (unsigned long)st.encode_errors,
              (unsigned long)st.play_queued,
              (unsigned long)st.play_dropped,
@@ -528,10 +576,14 @@ static void start_listening_now(void)
     esp_err_t err = voice_xiaozhi_start_listening();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "listen start request failed: %s", esp_err_to_name(err));
+        post_errorf("xiaozhi: start_listening: %s", esp_err_to_name(err));
+        return;
     }
     err = voice_audio_start_listen();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "audio listen start failed: %s", esp_err_to_name(err));
+        post_errorf("audio: listen start failed: %s", esp_err_to_name(err));
+        return;
     }
     ESP_LOGI(TAG, "listen start");
 }
@@ -753,6 +805,11 @@ static void dispatch_state_event(const voice_state_event_t *sev)
         } else {
             s_tick_anchor_ms = 0;
         }
+        if (s_snap.state == VOICE_STATE_THINKING) {
+            s_thinking_anchor_ms = now_ms();
+        } else {
+            s_thinking_anchor_ms = 0;
+        }
     }
 
     execute_actions(actions);
@@ -912,6 +969,7 @@ static void handle_session(const app_event_t *ev)
 {
     if (ev->data.session_connected) {
         if (s_snap.state == VOICE_STATE_CONNECTING) {
+            ESP_LOGI(TAG, "session connected");
             log_stage_heap("session");
             dispatch_session(VOICE_SESSION_CONNECTED);
         } else {
@@ -932,7 +990,7 @@ static void handle_session(const app_event_t *ev)
     if (s_snap.state == VOICE_STATE_CONNECTING || s_snap.state == VOICE_STATE_IDLE ||
         s_snap.state == VOICE_STATE_LISTENING || s_snap.state == VOICE_STATE_THINKING ||
         s_snap.state == VOICE_STATE_SPEAKING) {
-        ESP_LOGW(TAG, "session disconnected");
+        ESP_LOGW(TAG, "session disconnected in state %s", state_name(s_snap.state));
         stop_session_for_reconnect();
         dispatch_session(VOICE_SESSION_DISCONNECTED);
     }
@@ -948,7 +1006,7 @@ static void handle_audio_channel(const app_event_t *ev)
         return;
     }
 
-    ESP_LOGI(TAG, "audio channel closed");
+    ESP_LOGI(TAG, "audio channel closed (state %s)", state_name(s_snap.state));
     s_listen_pending = false;
     if (s_audio_ready && voice_audio_is_listening()) {
         (void)voice_audio_stop_listen();
@@ -995,6 +1053,9 @@ static void handle_tts_state(const app_event_t *ev)
         break;
 
     case APP_TTS_SENTENCE_START:
+        ESP_LOGI(TAG, "tts sentence");
+        break;
+
     default:
         break;
     }
@@ -1154,6 +1215,20 @@ static void app_task(void *arg)
             s_tick_anchor_ms = 0;
         }
 
+        if (s_snap.state == VOICE_STATE_THINKING) {
+            if (s_thinking_anchor_ms == 0) {
+                s_thinking_anchor_ms = now;
+            }
+            if (now - s_thinking_anchor_ms >= (int64_t)VOICE_APP_THINKING_TIMEOUT_MS) {
+                s_thinking_anchor_ms = now;
+                ESP_LOGW(TAG, "thinking timeout after %u ms",
+                         (unsigned)VOICE_APP_THINKING_TIMEOUT_MS);
+                post_errorf("thinking timeout");
+            }
+        } else {
+            s_thinking_anchor_ms = 0;
+        }
+
         if (now - last_stats_ms >= VOICE_APP_STATS_PERIOD_MS) {
             last_stats_ms = now;
             log_diagnostics();
@@ -1195,6 +1270,9 @@ esp_err_t voice_app_start(void)
     s_started = true;
 
     ESP_LOGI(TAG, "voice robot start");
+    esp_reset_reason_t reset_reason = esp_reset_reason();
+    ESP_LOGI(TAG, "reset reason=%s (%d)",
+             reset_reason_name(reset_reason), (int)reset_reason);
 
     s_queue = xQueueCreate(VOICE_APP_QUEUE_DEPTH, sizeof(app_event_t));
     if (s_queue == NULL) {
