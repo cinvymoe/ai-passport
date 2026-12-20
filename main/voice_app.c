@@ -218,6 +218,18 @@ static void audio_cb(voice_audio_event_t ev, void *ctx)
         app_event_t out = {0};
         out.type = APP_EVENT_AUDIO_PLAYBACK_DONE;
         (void)post_event(&out);
+    } else if (ev == VOICE_AUDIO_EV_ERROR) {
+        /*
+         * Capture read errors are retried inside the capture task while
+         * listening; surface playback failures so a reply cannot remain stuck
+         * in THINKING/SPEAKING after the decoder or write path failed.
+         */
+        if (s_audio_ready && voice_audio_is_listening()) {
+            return;
+        }
+        if (s_snap.state == VOICE_STATE_THINKING || s_snap.state == VOICE_STATE_SPEAKING) {
+            post_errorf("audio: playback error");
+        }
     }
 }
 
@@ -278,9 +290,15 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
         if (!s_accept_downlink || !s_audio_ready || ev->data == NULL || ev->len == 0) {
             return;
         }
-        (void)voice_audio_play_opus(ev->data, ev->len,
-                                    ev->sample_rate > 0 ? (uint32_t)ev->sample_rate : 0u,
-                                    ev->timestamp_ms);
+        esp_err_t play_err = voice_audio_play_opus(
+            ev->data, ev->len, ev->sample_rate > 0 ? (uint32_t)ev->sample_rate : 0u,
+            ev->timestamp_ms);
+        if (play_err == ESP_ERR_NO_MEM) {
+            ESP_LOGE(TAG, "playback rejected: no heap headroom");
+            post_errorf("audio: playback rejected: %s", esp_err_to_name(play_err));
+        } else if (play_err != ESP_OK) {
+            ESP_LOGW(TAG, "playback dropped: %s", esp_err_to_name(play_err));
+        }
         return;
 
     case VOICE_XIAOZHI_EVENT_INFO_DONE:
@@ -329,14 +347,6 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
         s_accept_downlink = false;
         out.type = APP_EVENT_AUDIO_CHANNEL;
         out.data.audio_channel_open = false;
-        (void)post_event(&out);
-        return;
-
-    case VOICE_XIAOZHI_EVENT_STT_REJECTED:
-        s_accept_downlink = false;
-        s_listen_pending = false;
-        s_tts_stop_pending = false;
-        out.type = APP_EVENT_STT_REJECTED;
         (void)post_event(&out);
         return;
 
@@ -580,6 +590,7 @@ static void start_listening_now(void)
         return;
     }
     s_listen_pending = false;
+    s_accept_downlink = false;
     if (!s_xiaozhi_ready || !s_audio_ready) {
         s_listen_pending = true;
         ESP_LOGW(TAG, "listen pending: modules not ready");
@@ -721,6 +732,7 @@ static void execute_actions(uint32_t actions)
             esp_err_t err = voice_xiaozhi_stop_listening();
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "stop listening request failed: %s", esp_err_to_name(err));
+                post_errorf("xiaozhi: stop_listening: %s", esp_err_to_name(err));
             }
         }
         if (s_audio_ready) {
@@ -1043,12 +1055,17 @@ static void handle_tts_state(const app_event_t *ev)
             s_accept_downlink = false;
             return;
         }
-        s_accept_downlink = true;
         s_tts_stop_pending = false;
         s_listen_pending = false;
         if (s_audio_ready && voice_audio_is_listening()) {
-            (void)voice_audio_stop_listen();
+            esp_err_t err = voice_audio_stop_listen();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "tts start: stop listen failed: %s", esp_err_to_name(err));
+                post_errorf("audio: stop listen failed: %s", esp_err_to_name(err));
+                return;
+            }
         }
+        s_accept_downlink = true;
         ESP_LOGI(TAG, "tts start");
         log_stage_heap("tts start");
         dispatch_tts(VOICE_TTS_SPEECH_STARTED);
@@ -1062,9 +1079,11 @@ static void handle_tts_state(const app_event_t *ev)
         if (s_audio_ready && voice_audio_is_playing()) {
             s_tts_stop_pending = true;
             ESP_LOGI(TAG, "tts stop (waiting playback)");
+            log_stage_heap("tts stop pending");
             return;
         }
         ESP_LOGI(TAG, "tts stop");
+        log_stage_heap("tts stop");
         dispatch_tts(VOICE_TTS_SPEECH_STOPPED);
         break;
 
@@ -1085,6 +1104,7 @@ static void handle_playback_done(void)
     if (s_tts_stop_pending) {
         s_tts_stop_pending = false;
         ESP_LOGI(TAG, "tts stop");
+        log_stage_heap("tts stop deferred");
     }
     log_stage_heap("playback done");
     voice_state_event_t sev = {0};
@@ -1107,31 +1127,6 @@ static void handle_battery(const app_event_t *ev)
     sev.type = VOICE_EVENT_BATTERY;
     sev.data.battery.soc = soc;
     sev.data.battery.mv = mv;
-    dispatch_state_event(&sev);
-}
-
-static void handle_stt_rejected(void)
-{
-    if (s_snap.state != VOICE_STATE_THINKING &&
-        s_snap.state != VOICE_STATE_LISTENING &&
-        s_snap.state != VOICE_STATE_SPEAKING) {
-        return;
-    }
-
-    ESP_LOGI(TAG, "stt rejected; returning idle");
-    s_accept_downlink = false;
-    s_listen_pending = false;
-    s_tts_stop_pending = false;
-    if (s_audio_ready) {
-        voice_audio_abort_playback();
-        if (voice_audio_is_listening()) {
-            (void)voice_audio_stop_listen();
-        }
-    }
-    log_stage_heap("stt rejected");
-
-    voice_state_event_t sev = {0};
-    sev.type = VOICE_EVENT_STT_REJECTED;
     dispatch_state_event(&sev);
 }
 
@@ -1220,9 +1215,6 @@ static void handle_app_event(const app_event_t *ev)
         break;
     case APP_EVENT_ERROR:
         handle_app_error(ev);
-        break;
-    case APP_EVENT_STT_REJECTED:
-        handle_stt_rejected();
         break;
     default:
         break;

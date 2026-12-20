@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -14,13 +15,22 @@
 #include "esp_xiaozhi_chat.h"
 #include "esp_xiaozhi_info.h"
 #include "esp_xiaozhi_protocol.h"
-#include "voice_prefix.h"
 
 static const char *TAG = "voice_xiaozhi";
 
 #define VOICE_XIAOZHI_CMD_QUEUE_DEPTH 16u
 #define VOICE_XIAOZHI_INIT_TIMEOUT_MS 5000
 #define VOICE_XIAOZHI_DEINIT_TIMEOUT_MS 20000
+/*
+ * Queue slots reserved for lifecycle commands.  Downlink audio may keep at
+ * most four packets pending in the 16-entry queue; each packet is copied into
+ * a heap event message, so a deeper audio backlog can consume tens of KB.
+ */
+#define VOICE_XIAOZHI_UPLINK_QUEUE_RESERVE 4u
+#define VOICE_XIAOZHI_DOWNLINK_QUEUE_RESERVE 12u
+#define VOICE_XIAOZHI_DOWNLINK_MIN_FREE_HEAP 16384u
+#define VOICE_XIAOZHI_DOWNLINK_MIN_LARGEST_BLOCK 12288u
+#define VOICE_XIAOZHI_UPLINK_MIN_FREE_HEAP 4096u
 
 /* Manual stop matches OK_CLICK -> LISTENING -> OK_CLICK -> THINKING. */
 #ifndef VOICE_XIAOZHI_LISTENING_MODE
@@ -47,12 +57,22 @@ typedef struct {
     voice_xiaozhi_cmd_t cmd;
     bool has_event;
     uint32_t generation;
+    TaskHandle_t notify_task;
+} voice_xiaozhi_msg_t;
+
+typedef struct {
+    voice_xiaozhi_msg_t base;
     voice_xiaozhi_event_t event;
     void *payload;
     size_t payload_len;
+} voice_xiaozhi_event_msg_t;
+
+typedef struct {
+    voice_xiaozhi_msg_t base;
+    void *payload;
+    size_t payload_len;
     uint32_t timestamp_ms;
-    TaskHandle_t notify_task;
-} voice_xiaozhi_msg_t;
+} voice_xiaozhi_opus_msg_t;
 
 static voice_xiaozhi_event_cb_t s_on_event;
 static void *s_event_ctx;
@@ -69,7 +89,9 @@ static volatile bool s_audio_channel_open;
 static volatile uint32_t s_session_generation;
 static volatile bool s_transport_connected;
 static volatile bool s_disconnect_emitted;
-static volatile bool s_turn_suppressed;
+static volatile bool s_turn_downlink_allowed;
+static volatile bool s_turn_tts_started;
+static int64_t s_last_downlink_drop_log_ms;
 static bool s_chat_initialized;
 static bool s_chat_started;
 static esp_xiaozhi_chat_handle_t s_chat_hd;
@@ -78,6 +100,8 @@ static bool s_event_registered;
 static esp_err_t s_init_result;
 static esp_err_t s_deinit_result;
 static void voice_xiaozhi_reap_resources(void);
+static bool api_queue_acquire(void);
+static void api_queue_release(void);
 
 static esp_xiaozhi_chat_info_t s_info;
 static bool s_info_valid;
@@ -137,31 +161,120 @@ static bool is_session_lifecycle_event(voice_xiaozhi_event_type_t type)
            type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED;
 }
 
-static bool turn_suppressed_get(void)
+static bool turn_downlink_allowed_get(void)
 {
-    return __atomic_load_n(&s_turn_suppressed, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&s_turn_downlink_allowed, __ATOMIC_ACQUIRE);
 }
 
-static void turn_suppressed_set(bool suppressed)
+static void turn_downlink_allowed_set(bool allowed)
 {
-    __atomic_store_n(&s_turn_suppressed, suppressed, __ATOMIC_RELEASE);
+    if (!allowed) {
+        __atomic_store_n(&s_turn_tts_started, false, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s_turn_downlink_allowed, allowed, __ATOMIC_RELEASE);
 }
 
-static bool is_turn_downlink_event(const voice_xiaozhi_event_t *event)
+static bool turn_tts_started_get(void)
+{
+    return __atomic_load_n(&s_turn_tts_started, __ATOMIC_ACQUIRE);
+}
+
+static void turn_tts_started_set(bool started)
+{
+    __atomic_store_n(&s_turn_tts_started, started, __ATOMIC_RELEASE);
+}
+
+static bool is_turn_blocked_event(const voice_xiaozhi_event_t *event)
 {
     if (event == NULL) {
         return false;
     }
     switch (event->type) {
     case VOICE_XIAOZHI_EVENT_AUDIO_OPUS:
-    case VOICE_XIAOZHI_EVENT_TTS_STATE:
     case VOICE_XIAOZHI_EVENT_SPEECH_STARTED:
-    case VOICE_XIAOZHI_EVENT_SPEECH_STOPPED:
         return true;
+    case VOICE_XIAOZHI_EVENT_TTS_STATE:
+        return event->tts_state != VOICE_XIAOZHI_TTS_STOP;
     case VOICE_XIAOZHI_EVENT_TEXT:
         return event->text_role == VOICE_XIAOZHI_TEXT_ASSISTANT;
     default:
         return false;
+    }
+}
+
+static bool is_tts_stop_event(const voice_xiaozhi_event_t *event)
+{
+    return event != NULL && event->type == VOICE_XIAOZHI_EVENT_TTS_STATE &&
+           event->tts_state == VOICE_XIAOZHI_TTS_STOP;
+}
+
+static void log_downlink_drop(size_t payload_len)
+{
+    int64_t now = now_ms();
+    if (now - s_last_downlink_drop_log_ms < 1000) {
+        return;
+    }
+    s_last_downlink_drop_log_ms = now;
+    ESP_LOGW(TAG,
+             "drop downlink opus len=%u: free=%lu min=%lu largest=%lu",
+             (unsigned)payload_len,
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+static bool downlink_queue_can_accept(size_t payload_len)
+{
+    if (!api_queue_acquire()) {
+        return false;
+    }
+    QueueHandle_t queue = s_cmd_queue;
+    UBaseType_t spaces = queue != NULL ? uxQueueSpacesAvailable(queue) : 0u;
+    api_queue_release();
+    if (spaces < VOICE_XIAOZHI_DOWNLINK_QUEUE_RESERVE) {
+        return false;
+    }
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
+        VOICE_XIAOZHI_DOWNLINK_MIN_FREE_HEAP) {
+        return false;
+    }
+    size_t need_largest = sizeof(voice_xiaozhi_event_msg_t) + payload_len + 256u;
+    if (need_largest < VOICE_XIAOZHI_DOWNLINK_MIN_LARGEST_BLOCK) {
+        need_largest = VOICE_XIAOZHI_DOWNLINK_MIN_LARGEST_BLOCK;
+    }
+    return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= need_largest;
+}
+
+static bool uplink_queue_can_accept(void)
+{
+    if (!api_queue_acquire()) {
+        return false;
+    }
+    QueueHandle_t queue = s_cmd_queue;
+    UBaseType_t spaces = queue != NULL ? uxQueueSpacesAvailable(queue) : 0u;
+    api_queue_release();
+    if (spaces < VOICE_XIAOZHI_UPLINK_QUEUE_RESERVE) {
+        return false;
+    }
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >=
+           VOICE_XIAOZHI_UPLINK_MIN_FREE_HEAP;
+}
+
+static void free_msg(voice_xiaozhi_msg_t *msg)
+{
+    if (msg == NULL) {
+        return;
+    }
+    if (msg->cmd == VOICE_XIAOZHI_CMD_EVENT) {
+        voice_xiaozhi_event_msg_t *event_msg = (voice_xiaozhi_event_msg_t *)msg;
+        free(event_msg->payload);
+        free(event_msg);
+    } else if (msg->cmd == VOICE_XIAOZHI_CMD_SEND_OPUS) {
+        voice_xiaozhi_opus_msg_t *opus_msg = (voice_xiaozhi_opus_msg_t *)msg;
+        free(opus_msg->payload);
+        free(opus_msg);
+    } else {
+        free(msg);
     }
 }
 
@@ -255,13 +368,13 @@ static bool enqueue_event(const voice_xiaozhi_event_t *event, const uint8_t *aud
     if (event == NULL) {
         return false;
     }
-    voice_xiaozhi_msg_t *msg = calloc(1, sizeof(*msg));
+    voice_xiaozhi_event_msg_t *msg = calloc(1, sizeof(*msg));
     if (msg == NULL) {
         return false;
     }
-    msg->cmd = VOICE_XIAOZHI_CMD_EVENT;
-    msg->has_event = true;
-    msg->generation = session_generation_current();
+    msg->base.cmd = VOICE_XIAOZHI_CMD_EVENT;
+    msg->base.has_event = true;
+    msg->base.generation = session_generation_current();
     msg->event = *event;
     msg->event.data = NULL;
 
@@ -288,7 +401,8 @@ static bool enqueue_event(const voice_xiaozhi_event_t *event, const uint8_t *aud
         return false;
     }
     QueueHandle_t queue = s_cmd_queue;
-    BaseType_t sent = xQueueSend(queue, &msg, 0);
+    voice_xiaozhi_msg_t *base = &msg->base;
+    BaseType_t sent = xQueueSend(queue, &base, 0);
     api_queue_release();
     if (sent != pdTRUE) {
         free(msg->payload);
@@ -305,18 +419,6 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
     memset(&ev, 0, sizeof(ev));
 
     switch (event) {
-    case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STARTED:
-        if (turn_suppressed_get()) {
-            return;
-        }
-        ev.type = VOICE_XIAOZHI_EVENT_SPEECH_STARTED;
-        break;
-    case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STOPPED:
-        if (turn_suppressed_get()) {
-            return;
-        }
-        ev.type = VOICE_XIAOZHI_EVENT_SPEECH_STOPPED;
-        break;
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_ERROR:
         ev.type = VOICE_XIAOZHI_EVENT_ERROR;
         ev.ok = false;
@@ -336,64 +438,55 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
         const esp_xiaozhi_chat_text_data_t *text =
             (const esp_xiaozhi_chat_text_data_t *)event_data;
         const bool is_user = text->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER;
-        if (!is_user && turn_suppressed_get()) {
+        if (!is_user && !turn_downlink_allowed_get()) {
             return;
         }
         ev.type = VOICE_XIAOZHI_EVENT_TEXT;
         ev.text_role = is_user ? VOICE_XIAOZHI_TEXT_USER : VOICE_XIAOZHI_TEXT_ASSISTANT;
         copy_string(ev.text, sizeof(ev.text), text->text);
-        if (!is_user) {
-            break;
+        if (is_user) {
+            /*
+             * Any user STT opens the reply path for this turn.  Do not gate on
+             * a wake-word prefix: the persona is configured server-side.
+             */
+            turn_tts_started_set(false);
+            turn_downlink_allowed_set(true);
+            ESP_LOGI(TAG, "stt received len=%u", (unsigned)strlen(ev.text));
         }
-
-        /*
-         * Evaluate the prefix synchronously in the component callback.  The
-         * suppression flag must be visible before any later TTS or binary
-         * packet callback for this turn can enqueue an event.
-         */
-        const size_t text_len = strlen(ev.text);
-        const bool matched = voice_prefix_match(ev.text);
-        turn_suppressed_set(!matched);
-        if (matched) {
-            ESP_LOGI(TAG, "stt prefix=matched len=%u", (unsigned)text_len);
-        } else {
-            ESP_LOGW(TAG, "stt prefix=rejected len=%u text=%s",
-                     (unsigned)text_len, ev.text);
-        }
-
-        (void)enqueue_event(&ev, NULL, 0);
-        if (!matched) {
-            memset(&ev, 0, sizeof(ev));
-            ev.type = VOICE_XIAOZHI_EVENT_STT_REJECTED;
-            (void)enqueue_event(&ev, NULL, 0);
-        }
-        return;
+        break;
     }
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_TTS_STATE:
-        if (turn_suppressed_get()) {
+        if (event_data == NULL) {
             return;
         }
-        ev.type = VOICE_XIAOZHI_EVENT_TTS_STATE;
-        if (event_data != NULL) {
-            const esp_xiaozhi_chat_tts_state_t *tts = (const esp_xiaozhi_chat_tts_state_t *)event_data;
-            switch (tts->state) {
-            case ESP_XIAOZHI_CHAT_TTS_STATE_START:
-                ev.tts_state = VOICE_XIAOZHI_TTS_START;
-                break;
-            case ESP_XIAOZHI_CHAT_TTS_STATE_STOP:
+        {
+            const esp_xiaozhi_chat_tts_state_t *tts =
+                (const esp_xiaozhi_chat_tts_state_t *)event_data;
+            if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_STOP) {
+                if (!turn_downlink_allowed_get() || !turn_tts_started_get()) {
+                    return;
+                }
+                ev.type = VOICE_XIAOZHI_EVENT_TTS_STATE;
                 ev.tts_state = VOICE_XIAOZHI_TTS_STOP;
-                break;
-            case ESP_XIAOZHI_CHAT_TTS_STATE_SENTENCE_START:
+                (void)enqueue_event(&ev, NULL, 0);
+                return;
+            }
+            if (!turn_downlink_allowed_get()) {
+                return;
+            }
+            if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_SENTENCE_START) {
                 ev.tts_state = VOICE_XIAOZHI_TTS_SENTENCE_START;
-                break;
-            default:
-                ev.tts_state = VOICE_XIAOZHI_TTS_STOP;
-                break;
+            } else if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_START) {
+                ev.tts_state = VOICE_XIAOZHI_TTS_START;
+                turn_tts_started_set(true);
+            } else {
+                return;
             }
             if (tts->text != NULL) {
                 copy_string(ev.text, sizeof(ev.text), tts->text);
             }
         }
+        ev.type = VOICE_XIAOZHI_EVENT_TTS_STATE;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_SYSTEM_CMD:
         ev.type = VOICE_XIAOZHI_EVENT_SYSTEM_CMD;
@@ -401,6 +494,8 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
             copy_string(ev.text, sizeof(ev.text), (const char *)event_data);
         }
         break;
+    case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STARTED:
+    case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STOPPED:
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_EMOJI:
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_JSON:
     default:
@@ -413,10 +508,14 @@ static void voice_xiaozhi_chat_event_cb(esp_xiaozhi_chat_event_t event, void *ev
 static void voice_xiaozhi_packet_cb(const esp_xiaozhi_chat_audio_t *packet, void *ctx)
 {
     (void)ctx;
-    if (turn_suppressed_get()) {
+    if (!turn_downlink_allowed_get()) {
         return;
     }
     if (packet == NULL || packet->payload == NULL || packet->payload_size == 0) {
+        return;
+    }
+    if (!downlink_queue_can_accept(packet->payload_size)) {
+        log_downlink_drop(packet->payload_size);
         return;
     }
     voice_xiaozhi_event_t ev;
@@ -443,6 +542,7 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
     case ESP_XIAOZHI_CHAT_EVENT_CONNECTED:
         s_transport_connected = true;
         s_disconnect_emitted = false;
+        turn_downlink_allowed_set(false);
         ESP_LOGI(TAG, "websocket connected");
         ev.type = VOICE_XIAOZHI_EVENT_CONNECTED;
         break;
@@ -452,6 +552,7 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
         }
         s_disconnect_emitted = true;
         s_transport_connected = false;
+        turn_downlink_allowed_set(false);
         ESP_LOGW(TAG, "websocket disconnected");
         ev.type = VOICE_XIAOZHI_EVENT_DISCONNECTED;
         break;
@@ -465,6 +566,7 @@ static void voice_xiaozhi_esp_event_handler(void *arg, esp_event_base_t base, in
         }
         s_transport_connected = false;
         s_disconnect_emitted = true;
+        turn_downlink_allowed_set(false);
         ev.type = VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED;
         break;
     case ESP_XIAOZHI_CHAT_EVENT_SERVER_GOODBYE:
@@ -487,7 +589,7 @@ static esp_err_t voice_xiaozhi_do_init(void)
     s_chat_started = false;
     s_audio_channel_open = false;
     s_activation_poll_active = false;
-    turn_suppressed_set(false);
+    turn_downlink_allowed_set(false);
 
     esp_xiaozhi_protocol_capabilities_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -543,7 +645,7 @@ static esp_err_t voice_xiaozhi_do_init(void)
 static esp_err_t voice_xiaozhi_do_deinit(void)
 {
     s_activation_poll_active = false;
-    turn_suppressed_set(false);
+    turn_downlink_allowed_set(false);
     (void)session_generation_next();
     s_transport_connected = false;
     s_disconnect_emitted = true;
@@ -727,7 +829,7 @@ static void voice_xiaozhi_handle_start_chat(void)
         return;
     }
     (void)session_generation_next();
-    turn_suppressed_set(false);
+    turn_downlink_allowed_set(false);
     s_audio_channel_open = false;
     s_transport_connected = false;
     s_disconnect_emitted = false;
@@ -748,7 +850,7 @@ static void voice_xiaozhi_handle_stop_chat(void)
         return;
     }
     s_activation_poll_active = false;
-    turn_suppressed_set(false);
+    turn_downlink_allowed_set(false);
     (void)session_generation_next();
     s_transport_connected = false;
     s_disconnect_emitted = true;
@@ -802,7 +904,7 @@ static void voice_xiaozhi_handle_close_audio_channel(void)
     }
 
     (void)session_generation_next();
-    turn_suppressed_set(false);
+    turn_downlink_allowed_set(false);
     s_transport_connected = false;
     s_disconnect_emitted = true;
     esp_err_t err = esp_xiaozhi_chat_close_audio_channel(s_chat_hd);
@@ -835,7 +937,7 @@ static void voice_xiaozhi_handle_start_listening(void)
         emit_error_event(ESP_ERR_INVALID_STATE, "start_listening", "chat not started");
         return;
     }
-    turn_suppressed_set(false);
+    turn_downlink_allowed_set(false);
     esp_err_t err = esp_xiaozhi_chat_send_start_listening(s_chat_hd, VOICE_XIAOZHI_LISTENING_MODE);
     if (err != ESP_OK) {
         emit_error_event(err, "start_listening", esp_err_to_name(err));
@@ -860,6 +962,7 @@ static void voice_xiaozhi_handle_abort_speaking(void)
         emit_error_event(ESP_ERR_INVALID_STATE, "abort_speaking", "chat not started");
         return;
     }
+    turn_downlink_allowed_set(false);
     esp_err_t err = esp_xiaozhi_chat_send_abort_speaking(
         s_chat_hd, ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_UNKNOWN);
     if (err != ESP_OK) {
@@ -867,27 +970,7 @@ static void voice_xiaozhi_handle_abort_speaking(void)
     }
 }
 
-/*
- * Best-effort abort for the prefix gate.  A rejected utterance must not turn
- * into an application ERROR event if the server has already stopped speaking
- * or the session raced with a disconnect.
- */
-static void voice_xiaozhi_send_abort_best_effort(const char *source)
-{
-    if (!s_chat_initialized || !s_chat_started) {
-        ESP_LOGW(TAG, "abort skipped (%s): chat not started",
-                 source != NULL ? source : "stt");
-        return;
-    }
-    esp_err_t err = esp_xiaozhi_chat_send_abort_speaking(
-        s_chat_hd, ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_UNKNOWN);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "abort failed (%s): %s",
-                 source != NULL ? source : "stt", esp_err_to_name(err));
-    }
-}
-
-static void voice_xiaozhi_handle_send_opus(const voice_xiaozhi_msg_t *msg)
+static void voice_xiaozhi_handle_send_opus(const voice_xiaozhi_opus_msg_t *msg)
 {
     if (!s_chat_initialized || !s_chat_started) {
         emit_error_event(ESP_ERR_INVALID_STATE, "send_opus", "chat not started");
@@ -955,7 +1038,7 @@ static bool voice_xiaozhi_process_command(voice_xiaozhi_msg_t *msg)
         if (msg->generation != session_generation_current()) {
             return true;
         }
-        voice_xiaozhi_handle_send_opus(msg);
+        voice_xiaozhi_handle_send_opus((const voice_xiaozhi_opus_msg_t *)msg);
         return true;
     default:
         return true;
@@ -990,43 +1073,44 @@ static void voice_xiaozhi_task(void *arg)
                     keep_running = false;
                 }
             } else if (msg->cmd == VOICE_XIAOZHI_CMD_EVENT) {
+                voice_xiaozhi_event_msg_t *event_msg = (voice_xiaozhi_event_msg_t *)msg;
                 if (msg->has_event) {
                     uint32_t current = session_generation_current();
                     if (msg->generation != current) {
-                        if (is_session_lifecycle_event(msg->event.type)) {
+                        if (is_session_lifecycle_event(event_msg->event.type)) {
                             ESP_LOGI(TAG, "drop stale event type=%d (session %lu != %lu)",
-                                     (int)msg->event.type,
+                                     (int)event_msg->event.type,
                                      (unsigned)msg->generation,
                                      (unsigned)current);
                         } else {
                             ESP_LOGD(TAG, "drop stale event type=%d (session %lu != %lu)",
-                                     (int)msg->event.type,
+                                     (int)event_msg->event.type,
                                      (unsigned)msg->generation,
                                      (unsigned)current);
                         }
                     } else {
-                        if (msg->event.type == VOICE_XIAOZHI_EVENT_STT_REJECTED) {
-                            voice_xiaozhi_send_abort_best_effort("stt");
-                        }
-                        if (turn_suppressed_get() && is_turn_downlink_event(&msg->event)) {
-                            ESP_LOGD(TAG, "drop suppressed event type=%d",
-                                     (int)msg->event.type);
+                        if (is_turn_blocked_event(&event_msg->event) &&
+                            !turn_downlink_allowed_get()) {
+                            ESP_LOGD(TAG, "drop stale turn event type=%d",
+                                     (int)event_msg->event.type);
                         } else {
-                            if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED) {
+                            if (event_msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_OPENED) {
                                 s_audio_channel_open = true;
-                            } else if (msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED ||
-                                       msg->event.type == VOICE_XIAOZHI_EVENT_DISCONNECTED) {
+                            } else if (event_msg->event.type == VOICE_XIAOZHI_EVENT_AUDIO_CHANNEL_CLOSED ||
+                                       event_msg->event.type == VOICE_XIAOZHI_EVENT_DISCONNECTED) {
                                 s_audio_channel_open = false;
                             }
-                            emit_event(&msg->event);
+                            emit_event(&event_msg->event);
+                            if (is_tts_stop_event(&event_msg->event)) {
+                                turn_downlink_allowed_set(false);
+                            }
                         }
                     }
                 }
             } else {
                 keep_running = voice_xiaozhi_process_command(msg);
             }
-            free(msg->payload);
-            free(msg);
+            free_msg(msg);
             if (!keep_running) {
                 if (deinit_waiter != NULL) {
                     xTaskNotifyGive(deinit_waiter);
@@ -1064,8 +1148,7 @@ static void voice_xiaozhi_reap_resources(void)
         voice_xiaozhi_msg_t *pending = NULL;
         while (xQueueReceive(s_cmd_queue, &pending, 0) == pdTRUE) {
             if (pending != NULL) {
-                free(pending->payload);
-                free(pending);
+                free_msg(pending);
             }
         }
         vQueueDelete(s_cmd_queue);
@@ -1078,6 +1161,8 @@ static void voice_xiaozhi_reap_resources(void)
     s_task = NULL;
     s_on_event = NULL;
     s_event_ctx = NULL;
+    turn_downlink_allowed_set(false);
+    s_last_downlink_drop_log_ms = 0;
     portENTER_CRITICAL(&s_api_mux);
     s_api_users = 0u;
     portEXIT_CRITICAL(&s_api_mux);
@@ -1136,6 +1221,8 @@ esp_err_t voice_xiaozhi_init(const voice_xiaozhi_config_t *cfg)
     __atomic_store_n(&s_session_generation, 0u, __ATOMIC_RELAXED);
     s_transport_connected = false;
     s_disconnect_emitted = false;
+    turn_downlink_allowed_set(false);
+    s_last_downlink_drop_log_ms = 0;
     s_init_result = ESP_FAIL;
     s_deinit_result = ESP_FAIL;
 
@@ -1302,8 +1389,11 @@ esp_err_t voice_xiaozhi_send_opus(const uint8_t *data, size_t len, uint32_t time
     if (!s_audio_channel_open) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!uplink_queue_can_accept()) {
+        return ESP_ERR_TIMEOUT;
+    }
 
-    voice_xiaozhi_msg_t *msg = calloc(1, sizeof(*msg));
+    voice_xiaozhi_opus_msg_t *msg = calloc(1, sizeof(*msg));
     if (msg == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -1313,11 +1403,11 @@ esp_err_t voice_xiaozhi_send_opus(const uint8_t *data, size_t len, uint32_t time
         return ESP_ERR_NO_MEM;
     }
     memcpy(copy, data, len);
-    msg->cmd = VOICE_XIAOZHI_CMD_SEND_OPUS;
+    msg->base.cmd = VOICE_XIAOZHI_CMD_SEND_OPUS;
+    msg->base.generation = session_generation_current();
     msg->payload = copy;
     msg->payload_len = len;
     msg->timestamp_ms = timestamp_ms;
-    msg->generation = session_generation_current();
 
     if (!api_queue_acquire()) {
         free(copy);
@@ -1325,7 +1415,8 @@ esp_err_t voice_xiaozhi_send_opus(const uint8_t *data, size_t len, uint32_t time
         return ESP_ERR_INVALID_STATE;
     }
     QueueHandle_t queue = s_cmd_queue;
-    BaseType_t sent = xQueueSend(queue, &msg, 0);
+    voice_xiaozhi_msg_t *base = &msg->base;
+    BaseType_t sent = xQueueSend(queue, &base, 0);
     api_queue_release();
     if (sent != pdTRUE) {
         free(copy);

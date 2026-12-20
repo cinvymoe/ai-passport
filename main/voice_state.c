@@ -379,21 +379,6 @@ void voice_state_handle(voice_state_t *state,
         }
         break;
 
-    case VOICE_EVENT_STT_REJECTED:
-        /*
-         * The prefix gate rejected this utterance.  The wrapper already
-         * aborted the server turn and dropped its TTS/audio; return to idle
-         * without treating it as a fatal error so the next OK works.
-         */
-        if (*state == VOICE_STATE_THINKING ||
-            *state == VOICE_STATE_LISTENING ||
-            *state == VOICE_STATE_SPEAKING) {
-            clear_error(snap);
-            set_state(state, snap, VOICE_STATE_IDLE);
-            add_action(actions, VOICE_ACTION_UPDATE_UI);
-        }
-        break;
-
     case VOICE_EVENT_ERROR:
         set_state(state, snap, VOICE_STATE_ERROR);
         copy_text(snap->error, sizeof(snap->error),
