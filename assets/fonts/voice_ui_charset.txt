@@ -2,6 +2,7 @@
 # Source: main/voice_ui.c block VOICE_UI_TEXT_BEGIN..VOICE_UI_TEXT_END
 # Printable ASCII U+0020..U+007E is always included.
 # Non-ASCII code points:
+U+00B7	·
 U+2026	…
 U+4E2D	中
 U+4E86	了
@@ -11,11 +12,11 @@ U+4F4D	位
 U+4F59	余
 U+4F5C	作
 U+5019	候
-U+518D	再
 U+51FA	出
 U+5269	剩
 U+52A8	动
 U+53D1	发
+U+53D6	取
 U+53EF	可
 U+540D	名
 U+540E	后
@@ -54,13 +55,13 @@ U+6700	最
 U+6709	有
 U+672A	未
 U+673A	机
-U+675F	束
 U+6761	条
 U+677E	松
 U+6A59	橙
 U+6B63	正
 U+6CD5	法
 U+6D3B	活
+U+6D88	消
 U+6FC0	激
 U+70B9	点
 U+70ED	热
@@ -76,7 +77,6 @@ U+7AEF	端
 U+7B49	等
 U+7B54	答
 U+7ED1	绑
-U+7ED3	结
 U+7EEA	绪
 U+7F51	网
 U+8003	考
@@ -97,10 +97,11 @@ U+914D	配
 U+91CD	重
 U+91CF	量
 U+9519	错
+U+952E	键
 U+957F	长
 U+97F3	音
 U+9891	频
 U+FF0C	，
 
-# Total required code points: 194
-# Non-ASCII code points: 99
+# Total required code points: 195
+# Non-ASCII code points: 100

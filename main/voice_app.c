@@ -401,6 +401,11 @@ static void xiaozhi_cb(const voice_xiaozhi_event_t *ev, void *ctx)
         if (ev->source[0] != '\0' && strcmp(ev->source, "send_opus") == 0) {
             return;
         }
+        if (ev->source[0] != '\0' && strcmp(ev->source, "abort_speaking") == 0) {
+            ESP_LOGW(TAG, "abort speaking ignored: %s",
+                     ev->error[0] != '\0' ? ev->error : esp_err_to_name(ev->error_code));
+            return;
+        }
         post_errorf("xiaozhi: %s: %s",
                     ev->source[0] != '\0' ? ev->source : "error",
                     ev->error[0] != '\0' ? ev->error : esp_err_to_name(ev->error_code));
@@ -663,6 +668,10 @@ static void start_listening_now(void)
     }
     err = voice_audio_start_listen();
     if (err != ESP_OK) {
+        esp_err_t rollback = voice_xiaozhi_stop_listening();
+        if (rollback != ESP_OK) {
+            ESP_LOGW(TAG, "listen rollback failed: %s", esp_err_to_name(rollback));
+        }
         ESP_LOGE(TAG, "audio listen start failed: %s", esp_err_to_name(err));
         post_errorf("audio: listen start failed: %s", esp_err_to_name(err));
         return;
@@ -820,6 +829,26 @@ static void execute_actions(uint32_t actions)
         }
         ESP_LOGI(TAG, "listen stop");
         log_stage_heap("listen stop");
+    }
+
+    if (actions & VOICE_ACTION_CANCEL_LISTEN) {
+        s_listen_pending = false;
+        s_accept_downlink = false;
+        s_tts_stop_pending = false;
+        if (s_audio_ready) {
+            esp_err_t err = voice_audio_stop_listen();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "audio stop listen failed: %s", esp_err_to_name(err));
+            }
+        }
+        if (s_xiaozhi_ready && voice_xiaozhi_is_audio_channel_open()) {
+            esp_err_t err = voice_xiaozhi_abort_speaking();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "abort speaking request failed: %s", esp_err_to_name(err));
+            }
+        }
+        ESP_LOGI(TAG, "listen cancel");
+        log_stage_heap("listen cancel");
     }
 
     if (actions & VOICE_ACTION_ABORT_SPEAKING) {

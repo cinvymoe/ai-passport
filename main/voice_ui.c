@@ -48,7 +48,9 @@ static const char *TAG = "voice_ui";
 #define VOICE_TXT_IDLE_TITLE        "待机"
 #define VOICE_TXT_IDLE_HINT         "按 OK 开始说话"
 #define VOICE_TXT_LISTEN_TITLE      "聆听中"
-#define VOICE_TXT_LISTEN_HINT       "请说话，再按 OK 结束"
+#define VOICE_TXT_LISTEN_HINT       "按 OK 发送 · 音量键取消"
+#define VOICE_TXT_CANCEL_TAB        "取消"
+#define VOICE_TXT_CANCEL_TAB_KEY    "音量键"
 #define VOICE_TXT_THINK_TITLE       "思考中…"
 #define VOICE_TXT_SPEAK_TITLE       "正在回答…"
 #define VOICE_TXT_SPEAK_HINT        "播放中"
@@ -115,6 +117,8 @@ static const char *const s_fixed_texts[] = {
     VOICE_TXT_IDLE_HINT,
     VOICE_TXT_LISTEN_TITLE,
     VOICE_TXT_LISTEN_HINT,
+    VOICE_TXT_CANCEL_TAB,
+    VOICE_TXT_CANCEL_TAB_KEY,
     VOICE_TXT_THINK_TITLE,
     VOICE_TXT_SPEAK_TITLE,
     VOICE_TXT_SPEAK_HINT,
@@ -197,6 +201,7 @@ static lv_obj_t *s_page_listen;
 static lv_obj_t *s_page_think;
 static lv_obj_t *s_page_speak;
 static lv_obj_t *s_page_error;
+static lv_obj_t *s_listen_cancel_tab;
 static lv_obj_t *s_page_bind;
 static lv_obj_t *s_page_bound;
 static lv_obj_t *s_page_unread;
@@ -531,6 +536,7 @@ static void clear_ui_pointers(void)
     s_page_think = NULL;
     s_page_speak = NULL;
     s_page_error = NULL;
+    s_listen_cancel_tab = NULL;
     s_page_bind = NULL;
     s_page_bound = NULL;
     s_page_unread = NULL;
@@ -940,6 +946,31 @@ static void create_error_page(void)
     if (hint != NULL) lv_label_set_text(hint, VOICE_TXT_ERROR_HINT);
 }
 
+/*
+ * Side tab aligned with the physical UP/DOWN volume rocker on the right edge
+ * of the portrait screen.  Amber fill with a dark label keeps it readable at a
+ * glance without covering the listening ring, title, or bottom hint.
+ */
+static void create_listen_cancel_tab(void)
+{
+    lv_obj_t *tab = create_box(s_root, 190, 142, 50, 78, UI_COLOR_AMBER,
+                               LV_OPA_COVER, 14);
+    if (tab == NULL) return;
+    s_listen_cancel_tab = tab;
+
+    /* Square off the right side so the tab sits flush against the screen edge. */
+    lv_obj_t *flush = create_box(tab, 30, 0, 20, 78, UI_COLOR_AMBER, LV_OPA_COVER, 0);
+    (void)flush;
+
+    lv_obj_t *title = create_label(tab, &voice_font_20, UI_COLOR_BG, 0, 13, 50, 24,
+                                   LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (title != NULL) lv_label_set_text(title, VOICE_TXT_CANCEL_TAB);
+    lv_obj_t *key = create_label(tab, &voice_font_14, UI_COLOR_BG, 0, 40, 50, 17,
+                                 LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_MODE_DOTS);
+    if (key != NULL) lv_label_set_text(key, VOICE_TXT_CANCEL_TAB_KEY);
+    set_hidden(tab, true);
+}
+
 static void create_bind_page(void)
 {
     s_page_bind = create_page();
@@ -1062,6 +1093,7 @@ static esp_err_t create_ui_locked(void)
                       VOICE_TXT_SEND_TITLE, UI_COLOR_AMBER,
                       VOICE_TXT_WAIT, UI_COLOR_MUTED, &voice_font_16);
     create_msg_error_page();
+    create_listen_cancel_tab();
 
     if (s_status_label == NULL || s_status_dot == NULL ||
         s_batt_pct == NULL || s_batt_body == NULL || s_batt_nub == NULL || s_batt_fill == NULL ||
@@ -1074,6 +1106,7 @@ static esp_err_t create_ui_locked(void)
         s_prov_url_caption == NULL || s_prov_url == NULL ||
         s_act_hint == NULL || s_act_code == NULL || s_act_countdown == NULL ||
         s_idle_detail == NULL || s_listen_ring == NULL || s_speak_ring == NULL ||
+        s_listen_cancel_tab == NULL ||
         s_error_detail == NULL ||
         s_page_bind == NULL || s_bind_qr == NULL || s_bind_code == NULL ||
         s_page_bound == NULL || s_bound_detail == NULL ||
@@ -1138,6 +1171,7 @@ static void apply_model_locked(const voice_ui_model_t *model)
         set_hidden(s_page_think, active_page != s_page_think);
         set_hidden(s_page_speak, active_page != s_page_speak);
         set_hidden(s_page_error, active_page != s_page_error);
+        set_hidden(s_listen_cancel_tab, active_page != s_page_listen);
         set_hidden(s_page_bind, active_page != s_page_bind);
         set_hidden(s_page_bound, active_page != s_page_bound);
         set_hidden(s_page_unread, active_page != s_page_unread);

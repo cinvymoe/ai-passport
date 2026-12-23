@@ -310,6 +310,12 @@ void voice_state_handle(voice_state_t *state,
 
     case VOICE_EVENT_UP_CLICK:
     case VOICE_EVENT_DOWN_CLICK: {
+        if (*state == VOICE_STATE_LISTENING) {
+            clear_error(snap);
+            set_state(state, snap, VOICE_STATE_IDLE);
+            add_action(actions, VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI);
+            break;
+        }
         int volume = snap->volume;
         if (volume > VOICE_VOLUME_MAX) {
             volume = VOICE_VOLUME_MAX;

@@ -539,6 +539,11 @@ static bool test_ok_click(void)
     CHECK(f.state == VOICE_STATE_LISTENING);
     CHECK(actions == (VOICE_ACTION_ABORT_SPEAKING |
                       VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    /* The interrupted listen starts cleanly and can still be volume-cancelled. */
+    actions = send_type(&f, VOICE_EVENT_UP_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 70);
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
 
     /* OK in ERROR retries and clears the error. */
     fixture_init(&f);
@@ -653,6 +658,51 @@ static bool test_volume(void)
     return true;
 }
 
+static bool test_listen_cancel(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    CHECK(reach_idle(&f));
+
+    /* UP in LISTENING cancels without changing volume. */
+    uint32_t actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_LISTENING);
+    CHECK(actions == (VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    actions = send_type(&f, VOICE_EVENT_UP_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 70);
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_SET_VOLUME) == 0);
+
+    /* DOWN in LISTENING also cancels, clears stale error, and keeps volume. */
+    actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_LISTENING);
+    snprintf(f.snap.error, sizeof(f.snap.error), "%s", "stale error");
+    actions = send_type(&f, VOICE_EVENT_DOWN_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 70);
+    CHECK(f.snap.error[0] == '\0');
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_SET_VOLUME) == 0);
+
+    /* Non-LISTENING states keep adjusting volume. */
+    actions = send_type(&f, VOICE_EVENT_UP_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 80);
+    CHECK(actions == (VOICE_ACTION_UPDATE_UI | VOICE_ACTION_SET_VOLUME));
+
+    /* A new OK after cancel starts a fresh listen with unchanged volume. */
+    actions = send_type(&f, VOICE_EVENT_OK_CLICK);
+    CHECK(f.state == VOICE_STATE_LISTENING);
+    CHECK(actions == (VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    actions = send_type(&f, VOICE_EVENT_DOWN_CLICK);
+    CHECK(f.state == VOICE_STATE_IDLE);
+    CHECK(f.snap.volume == 80);
+    CHECK(actions == (VOICE_ACTION_CANCEL_LISTEN | VOICE_ACTION_UPDATE_UI));
+    CHECK((actions & VOICE_ACTION_SET_VOLUME) == 0);
+    return true;
+}
+
 static bool test_long_ok(void)
 {
     fixture_t f;
@@ -730,6 +780,34 @@ static bool test_ok_click_unread_message(void)
     actions = send_event(&f, &ev);
     CHECK(f.state == VOICE_STATE_LISTENING);
     CHECK(actions == (VOICE_ACTION_START_LISTEN | VOICE_ACTION_UPDATE_UI));
+    return true;
+}
+
+static bool test_action_bits_unique(void)
+{
+    const uint32_t bits[] = {
+        VOICE_ACTION_START_PROVISIONING,
+        VOICE_ACTION_STOP_PROVISIONING,
+        VOICE_ACTION_CONNECT_WIFI,
+        VOICE_ACTION_REQUEST_XIAOZHI_INFO,
+        VOICE_ACTION_START_CHAT,
+        VOICE_ACTION_STOP_CHAT,
+        VOICE_ACTION_START_LISTEN,
+        VOICE_ACTION_STOP_LISTEN,
+        VOICE_ACTION_ABORT_SPEAKING,
+        VOICE_ACTION_RETRY,
+        VOICE_ACTION_UPDATE_UI,
+        VOICE_ACTION_SET_VOLUME,
+        VOICE_ACTION_CANCEL_LISTEN,
+        VOICE_ACTION_PLAY_MESSAGE,
+        VOICE_ACTION_START_RECORDING,
+    };
+    for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        CHECK(bits[i] != 0u);
+        for (size_t j = i + 1; j < sizeof(bits) / sizeof(bits[0]); j++) {
+            CHECK((bits[i] & bits[j]) == 0u);
+        }
+    }
     return true;
 }
 
@@ -868,8 +946,10 @@ int main(void)
         {"ok_click", test_ok_click},
         {"tts_and_playback", test_tts_and_playback},
         {"volume", test_volume},
+        {"listen_cancel", test_listen_cancel},
         {"long_ok", test_long_ok},
         {"ok_click_unread_message", test_ok_click_unread_message},
+        {"action_bits_unique", test_action_bits_unique},
         {"battery_and_error", test_battery_and_error},
         {"invalid_inputs", test_invalid_inputs},
     };

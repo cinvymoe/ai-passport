@@ -134,6 +134,8 @@ typedef enum {
     VOICE_ACTION_UPDATE_UI = 1u << 10,
     /* Volume changed (UP/DOWN click); integration calls voice_audio_set_volume(). */
     VOICE_ACTION_SET_VOLUME = 1u << 11,
+    /* UP/DOWN in LISTENING cancelled the current turn without changing volume. */
+    VOICE_ACTION_CANCEL_LISTEN = 1u << 14,
     /* Standby OK click with unread parent messages: replay the latest unread. */
     VOICE_ACTION_PLAY_MESSAGE = 1u << 12,
     /* Standby long OK: start a child voice reply recording. */
