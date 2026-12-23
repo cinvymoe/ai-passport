@@ -558,6 +558,7 @@ static void log_diagnostics(void)
     log_task_hwm("voice_net");
     log_task_hwm("voice_input");
     log_task_hwm("voice_battery");
+    log_task_hwm("voice_msg");
     ESP_LOGI(TAG, "events dropped=%lu",
              (unsigned long)__atomic_load_n(&s_event_drops, __ATOMIC_RELAXED));
 }

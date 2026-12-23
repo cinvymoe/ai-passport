@@ -503,6 +503,35 @@ static bool test_recording_state(void)
     return true;
 }
 
+static bool test_play_retry_state(void)
+{
+    voice_message_play_retry_t retry;
+    voice_message_play_retry_reset(&retry);
+    CHECK(retry.message_id == 0 && retry.failures == 0u);
+    CHECK(!voice_message_play_retry_on_failure(NULL, 9));
+    CHECK(!voice_message_play_retry_on_failure(&retry, 0));
+
+    /* The first failure schedules one automatic retry; a second consecutive
+     * failure stops automatic retries until the user replays or state changes. */
+    CHECK(voice_message_play_retry_on_failure(&retry, 9));
+    CHECK(retry.message_id == 9 && retry.failures == 1u);
+    CHECK(!voice_message_play_retry_on_failure(&retry, 9));
+    CHECK(retry.message_id == 9 && retry.failures == 2u);
+    CHECK(!voice_message_play_retry_on_failure(&retry, 9));
+    CHECK(retry.failures == VOICE_MESSAGE_PLAY_MAX_CONSECUTIVE_FAILURES);
+
+    /* A different message starts with its own automatic retry budget. */
+    CHECK(voice_message_play_retry_on_failure(&retry, 10));
+    CHECK(retry.message_id == 10 && retry.failures == 1u);
+
+    /* Reset (success or user replay) restores the retry budget. */
+    voice_message_play_retry_reset(&retry);
+    CHECK(retry.message_id == 0 && retry.failures == 0u);
+    CHECK(voice_message_play_retry_on_failure(&retry, 9));
+    CHECK(retry.failures == 1u);
+    return true;
+}
+
 typedef bool (*test_fn_t)(void);
 
 int main(void)
@@ -522,6 +551,7 @@ int main(void)
         {"resampler", test_resampler},
         {"ogg_muxer", test_ogg_muxer},
         {"recording_state", test_recording_state},
+        {"play_retry_state", test_play_retry_state},
     };
     size_t passed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
